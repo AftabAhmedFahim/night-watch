@@ -33,9 +33,21 @@ for f in harness/nights/*.json; do python harness/replay.py http://127.0.0.1:800
 python harness/replay.py http://127.0.0.1:8000 harness/nights/E5-rush.json --stagger-ms 0       # 30 concurrent requests
 ```
 
+`python harness/run_all.py <base_url> [--verbose]` replays Night 0 and every file in `harness/nights/` and prints one line per night.
+
 `harness/nights/` holds hand-worked nights in the Night 0 format: ledger and holds (E1), duplicates, 400 then resend,
 payload mismatch, a gap and a stale copy (E2), freeze (E3), a FRAUD verdict marking a payee (E4), and a 30-request rush on one
 account (E5).
+
+## Deploy
+
+- **Render** web service, Singapore region, built from the `Dockerfile`, free instance. Health check path: `/health`.
+- **Single worker** (`--workers 1` in the Dockerfile `CMD`). All state is in memory, so never scale above one instance or worker.
+- **Auto-deploy on every push to `main`** during the build window. Check the live URL with `python harness/run_all.py https://<service>.onrender.com`.
+- API keys (`GEMINI_*`, `GROQ_*`) are set in Render's environment, never in the repo.
+- **At submission: turn auto-deploy OFF** in Render, and record the deployed commit hash. The service must not change after 10:00 PM
+  and must stay up through the evaluation window.
+- The free instance sleeps when idle, and a restart wipes in-memory nights. Keep an external pinger on `/health` running during evaluation.
 
 ## Architecture
 

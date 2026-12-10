@@ -115,7 +115,8 @@ def send_order(idxs: list[int], deliveries: list[dict], waves: list[dict]) -> li
     return out
 
 
-async def run(base_url: str, path: str, stagger_ms: int) -> int:
+async def run(base_url: str, path: str, stagger_ms: int, quiet: bool = False) -> tuple[int, int, list[dict]]:
+    """Replay one night. Returns (passed, total, failures); failures carry idx, seq, type, problems."""
     with open(path, encoding="utf-8") as fh:
         night = json.load(fh)
     deliveries = night["deliveries"]
@@ -138,8 +139,9 @@ async def run(base_url: str, path: str, stagger_ms: int) -> int:
             for i, res in zip(order, await asyncio.gather(*tasks)):
                 results[i] = res
 
-    passed = 0
-    print(f"night {night.get('night')} ({path}), session suffix {suffix}")
+    passed, failures = 0, []
+    say = (lambda *a: None) if quiet else print
+    say(f"night {night.get('night')} ({path}), session suffix {suffix}")
     for i, d in enumerate(deliveries):
         status, body, secs = results[i]
         problems = diff(d.get("status", 200), d.get("body", {}), status, body)
@@ -148,12 +150,14 @@ async def run(base_url: str, path: str, stagger_ms: int) -> int:
         hard = [p for p in problems if not p.startswith("(warn")]
         ev = d["event"]
         tag = f"#{i:<3} seq={ev.get('seq')!s:<4} {str(ev.get('type')):<16} {d.get('wave', 'seq'):<4} {secs*1000:6.0f}ms"
-        print(f"{'PASS' if not hard else 'FAIL'} {tag}")
+        say(f"{'PASS' if not hard else 'FAIL'} {tag}")
         for p in problems:
-            print(f"       {p}")
+            say(f"       {p}")
         passed += not hard
-    print(f"\n{passed}/{len(deliveries)} deliveries passed")
-    return 0 if passed == len(deliveries) else 1
+        if hard:
+            failures.append({"idx": i, "seq": ev.get("seq"), "type": ev.get("type"), "problems": hard})
+    say(f"\n{passed}/{len(deliveries)} deliveries passed")
+    return passed, len(deliveries), failures
 
 
 def main() -> None:
@@ -162,7 +166,8 @@ def main() -> None:
     ap.add_argument("night_file")
     ap.add_argument("--stagger-ms", type=int, default=50)
     a = ap.parse_args()
-    sys.exit(asyncio.run(run(a.base_url, a.night_file, a.stagger_ms)))
+    passed, total, _ = asyncio.run(run(a.base_url, a.night_file, a.stagger_ms))
+    sys.exit(0 if passed == total else 1)
 
 
 if __name__ == "__main__":
