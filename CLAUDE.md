@@ -19,14 +19,14 @@ pytest -q                                                                     # 
 python harness/replay.py http://127.0.0.1:8000 docs/Night_Watch_Night_0.json  # replay a night, diff every field
 ```
 
-Copy `.env.example` to `.env` for the LLM (`LLM_PROVIDER`, `LLM_MODEL`, `LLM_API_KEY`). Never commit `.env`, and never print a key.
+Copy `.env.example` to `.env` and set `GEMINI_API_KEY`, `GEMINI_MODEL`, `GROQ_API_KEY`, `GROQ_MODEL`. Never commit `.env`, and never print a key.
 
 ## Module map
 
 | File | Owner | Does |
 |---|---|---|
 | `app/types.py` | shared | MISSING, Event, Session, Account, CompiledRule(set), RuleResult, StoredResponse, ack(), error_body(), parse_ts() |
-| `app/rules/compiler.py`, `prompt.py`, `llm.py` | **A** | English ruleset → CompiledRuleset; the only LLM call |
+| `app/rules/compiler.py`, `prompt.py`, `llm.py` | **A** | English ruleset → CompiledRuleset; the only LLM call site |
 | `app/features.py`, `app/facts.py`, `app/rules/evaluator.py` | **B** | f.* features, built-in facts, condition evaluation, rule ordering, facts collection |
 | `app/validation.py`, `app/sequencer.py` | **C** | 400 errors; in-order processing, duplicates, 409s, gap timer |
 | `app/pipeline.py`, `app/ledger.py`, `app/main.py`, `app/session.py`, `harness/`, deploy, README | **D** | PS §10.2 steps 1–7, money, holds, verdicts, freeze, wiring, deploy |
@@ -41,6 +41,11 @@ Call chain: `main.decide` → `validation.validate` → `sequencer.submit` → `
 3. **Edit only your own files.** Shared contracts change only in `app/types.py`, and only after telling the team.
 4. Don't copy Night 0's expected answers into app code. Night 0 is only for tests and the harness.
 5. Commit small and often to `main`, only your files, and run `git pull --rebase` before every push.
+6. **LLM: free tiers only, no paid credits.** Gemini Flash first; on 429 or timeout, fall back immediately to Groq (OpenAI-compatible)
+   in the same request. **One call per ruleset** (all uncached rule texts in, one condition per rule out). Outcome
+   (decision/reason/freeze/stop) is always regex-parsed, never from the LLM. Cache by exact text, per ruleset and per rule. No
+   double-compile cross-check: the validator is the safety net. 422 only if both providers fail or validation fails twice.
+   Details: plan.md, Person A.
 
 ## Critical traps (read before coding)
 
@@ -82,8 +87,8 @@ Call chain: `main.decide` → `validation.validate` → `sequencer.submit` → `
   that is null is MISSING_FIELD.** (PS §7.3, §7.6, §8.4)
 - **Timestamps are strict**: `YYYY-MM-DDTHH:MM:SS+06:00` only. Use `app.types.parse_ts`. (PS §7.2)
 - **explanation** comes from a template (e.g. `HOLD by R-ATO-03 (ACCOUNT_TAKEOVER); facts: ...`), never from the LLM. It is not graded, but it is required on money events. (PS §8.2)
-- **8 s per request, including rule compilation** and time spent waiting in the sequencer buffer. Keep the LLM timeout
-  around 5 s, compile rules in parallel, and cache by exact text. (PS §12, RL §1.8)
+- **8 s per request, including rule compilation** and time spent waiting in the sequencer buffer. The whole compile
+  (both providers, both attempts) has a **6 s budget**. Cache hits make no LLM call. (PS §12, RL §1.8)
 - **Integers may exceed 32 bits.** Python ints are fine, but never round-trip through float. Reject float amounts (`100.0`). (RL §1.4)
 - Steps 2/3 responses (frozen / insufficient funds) have `matched_rules: []` and `actions: []`, and are stored. Step 5 keeps
   `matched_rules` but sets reason_codes to `["HOLD_CAPACITY_EXCEEDED"]`. (PS §10.2)

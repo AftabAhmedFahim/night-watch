@@ -26,40 +26,63 @@ Run `pytest -q` before pushing. If you need a change in someone else's file, ask
 
 **Owns:** `app/rules/compiler.py`, `app/rules/prompt.py`, `app/rules/llm.py`, `tests/test_compiler.py`
 
+**LLM decision (team-wide): free tiers only, no paid credits.**
+- Primary: **Gemini Flash** (free tier), `GEMINI_API_KEY` and `GEMINI_MODEL`.
+- Fallback: **Groq** (free tier, OpenAI-compatible `https://api.groq.com/openai/v1/chat/completions`), `GROQ_API_KEY` and `GROQ_MODEL`.
+- **One LLM call per ruleset**: all rule texts that need compiling go in, and one JSON object with a condition per rule comes out.
+- Temperature 0, JSON mode. Groq's `response_format: {"type":"json_object"}` needs a top-level object,
+  so ask for `{"conditions": [{"i": 0, "when": {...}}, ...]}` rather than a bare array, and match each condition to its rule by `i`.
+
 **Interfaces**
 ```python
 # llm.py
-async def complete(prompt: str, timeout: float) -> str        # env LLM_PROVIDER/LLM_MODEL/LLM_API_KEY, temperature 0, JSON only
+class LLMError(Exception)                                       # both providers failed
+async def complete(prompt: str, timeout: float) -> str          # Gemini, then Groq within `timeout`; raises LLMError
 # compiler.py
 class CompileError(Exception)
-def parse_outcome(text: str) -> tuple[str, str, bool, bool]   # (decision, reason, freeze, stop)
-async def compile_rule(rule: dict) -> CompiledRule
-async def compile_ruleset(ruleset_json: dict) -> CompiledRuleset   # raises CompileError
+def parse_outcome(text: str) -> tuple[str, str, bool, bool]     # (decision, reason, freeze, stop)
+async def compile_conditions(texts: list[str], deadline: float) -> list[dict]   # ONE call; validated `when` per text
+async def compile_ruleset(ruleset_json: dict) -> CompiledRuleset                # raises CompileError
 ```
+(`compile_rule` in the current stub goes away; replace it with `compile_conditions`.)
 
 **Approach**
 - **Outcome by regex**, never the LLM: decision from "approve it" / "hold it" / "decline it"; reason from the 6 phrases
   (PRD §6 outcome table); freeze = "freeze the account" present; stop = "don't check any further rules" vs "keep checking the rest".
-  Exactly one decision word and one reason phrase, or CompileError.
-- **Condition by LLM**: send only the text. The prompt holds the full keyword table (PRD §6), the RL §1.7 conventions, the operator table,
-  and the Night 0 rules (R-1 and R-2 texts with their RL §1.7 compiled conditions) as few-shot examples. Ask for the `when` JSON only.
-  Phrases with no keyword (e.g. "risk score", "out_count over 60 minutes") must map to a fact name outside the table, e.g.
-  `"undefined.risk_score"`, never to the nearest real keyword.
-- **Validator** (reject → retry once → CompileError):
+  Exactly one decision word and one reason phrase, or CompileError right away (no LLM call can fix it).
+- **Conditions by one LLM call**: the prompt holds the full keyword table (PRD §6), the RL §1.7 conventions, the operator table,
+  and the Night 0 rules (R-1 and R-2 texts with their RL §1.7 compiled conditions) as few-shot examples. Send the numbered rule texts
+  and ask for the `when` of each, JSON only. Phrases with no keyword (e.g. "risk score", "out_count over 60 minutes") must map to a fact
+  name outside the table, e.g. `"undefined.risk_score"`, never to the nearest real keyword.
+- **Caches** (module-level dicts; store successes only):
+  - per ruleset: `json.dumps(ruleset_json, sort_keys=True)` → CompiledRuleset. A hit needs no work at all.
+  - per rule: exact text → validated `when`. Only texts that miss this cache go into the LLM call. If every text hits, there's no call.
+  - Identical texts within one ruleset are sent once.
+- Compile **enabled** rules only. Disabled rules never run and never contribute facts.
+- **Validator**, run on every returned condition:
   - every fact is in the keyword table (incl. `event.<path>` of a real field), or is clearly marked undefined;
   - ops are valid, and value types fit the op (numbers for gt/gte/lt/lte, arrays for in/not_in/contains_any, strings in contains_any);
-  - depth ≤ 5;
+  - depth ≤ 5; exactly one condition per text sent;
   - **every number and every double-quoted string in the text appears as a value in the AST** (numbers that are part of a keyword,
     like the 10 in "in the 10 minutes before", count as used by `f.out_count_10m`).
-- All rules compiled in parallel (`asyncio.gather`), LLM timeout ~5 s, one retry, whole ruleset < ~6.5 s.
-- Cache by exact rule text (module-level dict), because the grader replays rulesets across nights and paths.
-- Disabled rules: still compile them (cheap via the cache), or skip and keep them as disabled. Either way they never run.
+  - Non-JSON or a wrong shape counts as a validation failure.
+- **No double-compile cross-checking.** One call, then trust the validator.
+- **Timing: total compile budget 6 s** (deadline = start + 6 s), inside the 8 s request limit.
+  - Attempt 1: Gemini with a ~2.5 s timeout. On **429, timeout** or any other provider error (5xx, network), fall back
+    **immediately** to Groq with the remaining budget, in the same request.
+  - After a Gemini 429, skip Gemini for ~60 s and go straight to Groq (free-tier rate limits).
+  - If validation fails, make attempt 2 (only the rules that failed, with the validator's error messages added to the prompt) through the
+    same Gemini→Groq chain, if ≥ 1 s of budget is left.
+  - **422 only if both providers fail, or validation fails twice**, or the budget runs out. Then raise CompileError.
+- Never log keys, prompts with keys, or full provider error bodies (they can echo headers).
 
 **Done when**
-- [ ] Night 0 R-1 and both R-2 rules compile to exactly the RL §1.7 JSON.
+- [ ] Night 0 R-1 and R-2 (both rules in one call) compile to exactly the RL §1.7 JSON.
 - [ ] `parse_outcome` handles outcome-first and outcome-last wording and every reason phrase.
 - [ ] Validator rejects a missing number, a wrong op, an unknown keyword mapped to a real one.
-- [ ] A forced LLM timeout gives CompileError in < 8 s total.
+- [ ] Gemini mocked to 429 or timeout gives a Groq answer in the same `compile_ruleset` call.
+- [ ] Both providers mocked to fail gives CompileError in ≤ 6 s; validation failing twice gives CompileError.
+- [ ] A second identical ruleset, or a ruleset whose texts are all cached, makes 0 LLM calls.
 - [ ] No key in code, logs or git.
 
 **Test cases**
@@ -73,6 +96,9 @@ async def compile_ruleset(ruleset_json: dict) -> CompiledRuleset   # raises Comp
 - "failed to log in ... in the 25 minutes" gives `f.failed_25m`; "... in the 45 minutes" gives `f.failed_logins_45m`
 - "outgoing payments ... in the 60 minutes" gives `f.out_cnt_60m`; "... 10 minutes" gives `f.out_count_10m`
 - "aged 60 or more" gives `event.customer.age_band eq "60+"` (an enum value, not gte)
+- A RULES_UPDATE that keeps one rule's text unchanged and adds a new rule: the LLM call contains only the new text
+  (Night 0's R-ATO-02 is reworded in R-2, so it is a cache miss there: exact text only)
+- LLM returns 1 condition for 2 texts gives a validation failure and then attempt 2
 
 ---
 
@@ -200,7 +226,7 @@ class Ledger: open, available, credit, debit, reserve, hour_key, capacity_left, 
 - Append every processed valid event (incl. 422 and non-money) to `session.history` **after** computing its own features.
 - Explanation template: `"{DECISION} by {ids or 'default'} ({reasons}); facts: k=v, ..."` (JSON-style values, `true`/`null`).
 - Deploy: single worker; a host that keeps the process alive (no scale-to-zero that would wipe state mid-night); a keep-alive pinger on `/health`.
-  Set the LLM env vars on the host. Record the deployed commit hash.
+  Set GEMINI_API_KEY, GEMINI_MODEL, GROQ_API_KEY, GROQ_MODEL on the host. Record the deployed commit hash.
 
 **Done when**
 - [ ] Night 0 passes 7/7 locally and against the deployed URL.
