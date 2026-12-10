@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
@@ -20,6 +21,10 @@ from app.validation import validate  # noqa: E402
 
 log = logging.getLogger("night-watch.main")
 app = FastAPI()
+
+if os.getenv("DEBUG_UI") == "1":
+    from app.debug import router as debug_router  # noqa: E402
+    app.include_router(debug_router)
 
 
 @app.get("/health")

@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Night Watch · debug</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #0B0E13; --panel: #121821; --inset: #0E131A; --border: #1E2530;
+    --text: #E6EAF0; --muted: #9AA4B2; --amber: #F5B544; --teal: #2DD4BF; --red: #F87171;
+    --mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
+    --sans: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 var(--sans); }
+  .mono { font-family: var(--mono); }
+  .muted { color: var(--muted); }
+  button, select { font: inherit; color: var(--text); }
+
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 17px; letter-spacing: -0.01em; }
+  .pill { font-size: 12px; font-weight: 500; color: var(--muted); border: 1px solid var(--border); border-radius: 6px; padding: 1px 8px; }
+  .spacer { flex: 1; }
+  .ctl { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+  select { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-family: var(--mono); font-size: 13px; }
+  .btn { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 6px 14px; cursor: pointer; font-weight: 500; font-size: 13px; }
+  .btn:hover { border-color: var(--amber); }
+  .btn:focus-visible, select:focus-visible, .sess:focus-visible, input:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: inline-block; }
+  .dot.ok { background: var(--teal); } .dot.bad { background: var(--red); }
+  input[type=checkbox] { accent-color: var(--amber); }
+
+  .layout { display: grid; grid-template-columns: 224px minmax(0, 1fr); min-height: calc(100vh - 57px); }
+  aside { border-right: 1px solid var(--border); padding: 18px 12px; }
+  .side-h { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; color: var(--muted); text-transform: uppercase; margin: 0 6px 10px; }
+  #sessList { max-height: 58vh; overflow: auto; }
+  .sess { display: flex; width: 100%; justify-content: space-between; align-items: center; gap: 8px; background: none; border: 0; border-radius: 8px; padding: 8px 8px; cursor: pointer; font-family: var(--mono); font-size: 12.5px; text-align: left; margin-bottom: 4px; }
+  .sess:hover { background: var(--panel); }
+  .sess.on { background: var(--panel); font-weight: 600; }
+  .sess span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sess .n { color: var(--muted); font-size: 12px; flex-shrink: 0; }
+  .sess.on .n { color: var(--amber); }
+  .counters { margin: 0 6px; display: grid; grid-template-columns: 1fr auto; row-gap: 4px; font-size: 13px; }
+  .counters dd { margin: 0; font-family: var(--mono); font-weight: 600; text-align: right; }
+  .counters dt { color: var(--text); }
+
+  main { padding: 18px 20px; display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
+  .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .card { padding: 14px 16px; }
+  .card .lbl { font-size: 12px; color: var(--muted); }
+  .card .big { font-family: var(--sans); font-size: 26px; font-weight: 700; margin: 2px 0; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; }
+  .card .sub { font-size: 12px; color: var(--muted); }
+  .amber { color: var(--amber); }
+  .bar { height: 6px; background: var(--border); border-radius: 4px; overflow: hidden; margin-top: 8px; }
+  .bar > i { display: block; height: 100%; background: var(--amber); width: 0; transition: width .3s; }
+
+  .ph { display: flex; justify-content: space-between; align-items: center; padding: 12px 14px; gap: 10px; }
+  .ph h2 { margin: 0; font-size: 14px; font-weight: 600; }
+  .ph .meta { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+  .tbl-wrap { overflow: auto; max-height: 360px; border-top: 1px solid var(--border); }
+  table { border-collapse: collapse; width: 100%; min-width: 820px; font-size: 13px; }
+  th { text-align: left; font-weight: 500; color: var(--muted); padding: 8px 10px; position: sticky; top: 0; background: var(--panel); border-bottom: 1px solid var(--border); white-space: nowrap; }
+  td { padding: 7px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover { background: #161D27; }
+  tbody tr.sel { background: #2A1F0B; }
+  tbody tr.sel td:first-child { box-shadow: inset 3px 0 0 var(--amber); }
+  td.r, th.r { text-align: right; }
+  .type { font-weight: 500; }
+  .badge { display: inline-block; font-family: var(--mono); font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 5px; background: #1E2530; color: #C3CAD4; }
+  .badge.APPROVE { background: rgba(45,212,191,.14); color: var(--teal); }
+  .badge.HOLD { background: rgba(245,181,68,.16); color: var(--amber); }
+  .badge.DECLINE, .badge.ERR { background: rgba(248,113,113,.14); color: var(--red); }
+
+  .split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+  .pb { padding: 0 14px 14px; }
+  .facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; }
+  .fact { background: var(--inset); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; min-width: 0; }
+  .fact .k { font-family: var(--mono); font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+  .fact .v { font-family: var(--mono); font-weight: 600; margin-top: 2px; overflow-wrap: anywhere; }
+  .v.t { color: var(--amber); } .v.null { color: var(--muted); font-weight: 400; }
+  .expl { margin: 12px 0 0; font-size: 13px; }
+  .rule { background: var(--inset); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; }
+  .rule .rh { font-size: 12px; color: var(--muted); }
+  .rule .rh b { font-family: var(--mono); color: var(--amber); font-weight: 600; margin-right: 6px; }
+  .rule.off { border-style: dashed; }
+  .rule.off .rh b { color: var(--muted); }
+  .rule q { display: block; margin: 6px 0 8px; font-size: 13px; }
+  pre { margin: 0; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-word; color: #C3CAD4; }
+  pre .then { color: var(--teal); }
+  .empty { color: var(--muted); font-size: 13px; padding: 4px 0; }
+  .rules-scroll { max-height: 420px; overflow: auto; }
+
+  @media (max-width: 900px) {
+    .layout { grid-template-columns: 1fr; }
+    aside { border-right: 0; border-bottom: 1px solid var(--border); display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .split { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 520px) {
+    aside, .cards { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#F5B544" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+    Night Watch
+  </div>
+  <span class="pill">debug · read-only</span>
+  <div class="spacer"></div>
+  <div class="ctl"><label for="sessSel">Session</label><select id="sessSel"></select></div>
+  <div class="ctl" title="GET /health"><span id="hdot" class="dot"></span><span id="htxt" class="mono">/health</span></div>
+  <div class="ctl"><input type="checkbox" id="auto"><label for="auto">Auto 5 s</label></div>
+  <button class="btn" id="refresh" type="button">Refresh</button>
+</header>
+
+<div class="layout">
+  <aside>
+    <div>
+      <div class="side-h">Live sessions</div>
+      <div id="sessList"><div class="empty">No sessions yet.</div></div>
+    </div>
+    <div>
+      <div class="side-h" style="margin-top:14px">Sequencer</div>
+      <dl class="counters">
+        <dt>next_seq</dt><dd id="cNext">—</dd>
+        <dt>buffered</dt><dd id="cBuf">—</dd>
+        <dt>given up</dt><dd id="cGiven">—</dd>
+        <dt>duplicates</dt><dd id="cDup">—</dd>
+      </dl>
+    </div>
+  </aside>
+
+  <main>
+    <section class="cards">
+      <div class="panel card"><div class="lbl" id="k1l">Available</div><div class="big" id="k1">—</div><div class="sub" id="k1s"></div></div>
+      <div class="panel card"><div class="lbl">Open holds</div><div class="big amber" id="k2">—</div><div class="sub" id="k2s">awaiting analyst verdict</div></div>
+      <div class="panel card"><div class="lbl" id="k3l">Hold capacity</div><div class="big" id="k3">—</div><div class="bar"><i id="k3b"></i></div></div>
+      <div class="panel card"><div class="lbl">Frozen accounts</div><div class="big" id="k4">—</div><div class="sub" id="k4s"></div></div>
+    </section>
+
+    <section class="panel">
+      <div class="ph"><h2>Events in seq order</h2><span class="meta" id="evMeta"></span></div>
+      <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Seq</th><th>ts</th><th>Type</th><th>Decision</th><th>Reasons</th><th>Matched</th><th class="r">Balance after</th></tr></thead>
+          <tbody id="evBody"><tr><td colspan="7" class="muted">No events.</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="split">
+      <div class="panel">
+        <div class="ph"><h2 id="fTitle">Facts</h2></div>
+        <div class="pb"><div class="facts" id="facts"></div><p class="expl" id="expl"></p></div>
+      </div>
+      <div class="panel">
+        <div class="ph"><h2 id="rTitle">Live ruleset</h2><span class="meta" id="rMeta"></span></div>
+        <div class="pb rules-scroll" id="rules"></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const state = { sid: null, seq: null, detail: null, timer: null, req: 0 };
+  const taka = (n) => (n === null || n === undefined) ? "—" : "\u09F3" + Number(n).toLocaleString("en-US");
+  const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+  const dash = (v) => (v === null || v === undefined) ? "—" : String(v);
+
+  async function getJSON(url) {
+    const r = await fetch(url, { cache: "no-store" });
+    if (!r.ok) throw new Error(url + " " + r.status);
+    return r.json();
+  }
+
+  async function health() {
+    try { await getJSON("/health"); $("hdot").className = "dot ok"; $("htxt").textContent = "/health ok"; }
+    catch { $("hdot").className = "dot bad"; $("htxt").textContent = "/health down"; }
+  }
+
+  function clearView() {
+    state.detail = null; state.seq = null;
+    $("k1l").textContent = "Available"; $("k1").textContent = "—"; $("k1s").textContent = "";
+    $("k2").textContent = "—"; $("k2s").textContent = "awaiting analyst verdict";
+    $("k3l").textContent = "Hold capacity"; $("k3").textContent = "—"; $("k3b").style.width = "0%";
+    $("k4").textContent = "—"; $("k4s").textContent = "";
+    $("cNext").textContent = "—"; $("cBuf").textContent = "—"; $("cGiven").textContent = "—"; $("cDup").textContent = "—";
+    const tr = el("tr"), td = el("td", "muted", "No events."); td.colSpan = 7; tr.append(td);
+    $("evBody").replaceChildren(tr); $("evMeta").textContent = "";
+    $("fTitle").textContent = "Facts"; $("facts").replaceChildren(); $("expl").textContent = "";
+    $("rTitle").textContent = "Live ruleset"; $("rMeta").textContent = ""; $("rules").replaceChildren();
+  }
+
+  function renderSessions(list) {
+    const box = $("sessList"), sel = $("sessSel");
+    box.replaceChildren(); sel.replaceChildren();
+    if (!list.length) { box.append(el("div", "empty", "No sessions yet.")); sel.append(el("option", "", "none")); return; }
+    for (const s of list) {
+      const total = Math.max(s.next_seq - 1, s.events_processed);
+      const b = el("button", "sess" + (s.session_id === state.sid ? " on" : ""));
+      b.type = "button";
+      b.append(el("span", "", s.session_id), el("span", "n", s.events_processed + "/" + total));
+      b.title = (s.ended ? "ended" : "live") + " · " + s.open_holds + " open holds · " + s.frozen_count + " frozen";
+      b.addEventListener("click", () => select(s.session_id));
+      box.append(b);
+      const o = el("option", "", s.session_id + (s.ended ? " · ended" : ""));
+      o.value = s.session_id; o.selected = s.session_id === state.sid;
+      sel.append(o);
+    }
+  }
+
+  function renderCards(d) {
+    const a = d.accounts[0];
+    $("k1l").textContent = a ? a.account_id + " available" : "Available";
+    $("k1").textContent = a ? taka(a.available) : "—";
+    const extra = d.accounts.slice(1).map((x) => x.account_id + " " + taka(x.available)).join(" · ");
+    $("k1s").textContent = a ? ("opened at " + taka(a.opening_balance) + (extra ? " · " + extra : "")) : "";
+
+    const holdSum = d.open_holds.reduce((t, h) => t + h.amount, 0);
+    $("k2").textContent = d.open_holds.length + " \u00B7 " + taka(holdSum);
+    $("k2s").textContent = d.open_holds.length ? "awaiting analyst verdict: seq " + d.open_holds.map((h) => h.seq).join(", ") : "none awaiting verdict";
+
+    const last = [...d.events].reverse().find((e) => e.ts);
+    const key = last ? last.ts.slice(0, 13) : null;
+    const used = key ? (d.hold_capacity.used_by_hour[key] || 0) : 0;
+    const lim = d.hold_capacity.per_hour_limit;
+    $("k3l").textContent = "Hold capacity" + (key ? " \u00B7 " + key.slice(11) + ":00" : "");
+    $("k3").textContent = used + " / " + dash(lim);
+    $("k3b").style.width = lim ? Math.min(100, (used / lim) * 100) + "%" : "0%";
+
+    $("k4").textContent = d.frozen.length;
+    $("k4s").textContent = d.frozen.length ? d.frozen.join(", ") : (d.ruleset ? "ruleset " + d.ruleset.version + " live" : "no ruleset");
+  }
+
+  function renderSequencer(q) {
+    $("cNext").textContent = dash(q.next_seq);
+    $("cBuf").textContent = q.buffered.length; $("cBuf").title = q.buffered.join(", ");
+    $("cGiven").textContent = q.given_up.length; $("cGiven").title = q.given_up.join(", ");
+    $("cDup").textContent = dash(q.duplicates_served);
+    $("cDup").title = q.duplicates_served === null ? "not tracked by core" : "";
+  }
+
+  function renderEvents(d) {
+    const body = $("evBody");
+    body.replaceChildren();
+    if (!d.events.length) { const tr = el("tr"); const td = el("td", "muted", "No events."); td.colSpan = 7; tr.append(td); body.append(tr); }
+    for (const e of d.events) {
+      const tr = el("tr", e.seq === state.seq ? "sel" : "");
+      tr.tabIndex = 0;
+      tr.dataset.seq = String(e.seq);
+      const type = el("td", "type", e.type || "—");
+      if (e.amount !== null && e.amount !== undefined) type.append(el("span", "muted", " " + taka(e.amount) + (e.rail ? " " + e.rail : "")));
+      const dec = el("td");
+      if (e.decision) dec.append(el("span", "badge " + e.decision, e.decision));
+      else dec.append(el("span", "badge ERR", e.status + " " + (e.error || "")));
+      tr.append(
+        el("td", "mono", e.seq), el("td", "mono muted", e.ts ? e.ts.slice(11, 19) : "—"), type, dec,
+        el("td", "", (e.reason_codes || []).join(", ") || "—"),
+        el("td", "mono", (e.matched_rules || []).join(", ") || "—"),
+        el("td", "mono r", taka(e.balance_after)),
+      );
+      const pick = () => {
+        state.seq = e.seq;
+        for (const row of body.children) row.classList.toggle("sel", Number(row.dataset.seq) === state.seq);
+        renderFacts(d);
+      };
+      tr.addEventListener("click", pick);
+      tr.addEventListener("keydown", (k) => { if (k.key === "Enter" || k.key === " ") { k.preventDefault(); pick(); } });
+      body.append(tr);
+    }
+    const q = d.sequencer, bits = [d.events.length + " processed"];
+    if (q.buffered.length) bits.push("buffered [" + q.buffered.join(", ") + "]");
+    if (q.given_up.length) bits.push("given up [" + q.given_up.join(", ") + "]");
+    $("evMeta").textContent = bits.join(" \u00B7 ");
+  }
+
+  function renderFacts(d) {
+    const e = d.events.find((x) => x.seq === state.seq);
+    const box = $("facts"); box.replaceChildren();
+    if (!e) { $("fTitle").textContent = "Facts"; $("expl").textContent = "Select an event."; return; }
+    $("fTitle").textContent = "Seq " + e.seq + " \u00B7 facts read by live rules";
+    const facts = e.facts || {};
+    const keys = Object.keys(facts);
+    if (!keys.length) box.append(el("div", "empty", e.facts ? "No facts read." : "This event did not run the rules."));
+    for (const k of keys) {
+      const v = facts[k], c = el("div", "fact");
+      const cls = v === null ? "v null" : (v === true ? "v t" : "v");
+      c.append(el("div", "k", k), el("div", cls, v === null ? "missing" : (typeof v === "object" ? JSON.stringify(v) : String(v))));
+      box.append(c);
+    }
+    $("expl").textContent = e.explanation || (e.error ? e.status + " " + e.error : "");
+  }
+
+  function renderRules(d) {
+    const box = $("rules"); box.replaceChildren();
+    const rs = d.ruleset;
+    $("rTitle").textContent = rs ? "Live ruleset " + rs.version : "Live ruleset";
+    $("rMeta").textContent = rs ? "default " + rs.default.decision + " \u00B7 " + rs.default.reason : "";
+    if (!rs) { box.append(el("div", "empty", "No ruleset loaded.")); return; }
+    if (!rs.rules.length) box.append(el("div", "empty", "No rules; the default decides."));
+    for (const r of [...rs.rules].sort((a, b) => (a.priority - b.priority) || a.id.localeCompare(b.id))) {
+      const c = el("div", "rule" + (r.enabled ? "" : " off"));
+      const h = el("div", "rh");
+      h.append(el("b", "", r.id), document.createTextNode("priority " + r.priority + " \u00B7 " + (r.stop ? "stop" : "keep checking") + (r.enabled ? "" : " \u00B7 disabled")));
+      c.append(h);
+      if (r.text) c.append(el("q", "", r.text));
+      const pre = el("pre");
+      pre.append(document.createTextNode("when: " + JSON.stringify(r.compiled_when) + "\n"));
+      pre.append(el("span", "then", "then: " + r.decision + " \u00B7 " + r.reason + " \u00B7 stop " + r.stop + (r.freeze ? " \u00B7 freeze" : "")));
+      c.append(pre);
+      box.append(c);
+    }
+  }
+
+  async function refresh() {
+    const req = ++state.req;
+    health();
+    try {
+      const list = await getJSON("/debug/sessions");
+      if (req !== state.req) return;
+      if (!list.some((s) => s.session_id === state.sid)) state.sid = list.length ? list[0].session_id : null;
+      renderSessions(list);
+      if (!state.sid) { clearView(); return; }
+      const d = await getJSON("/debug/sessions/" + encodeURIComponent(state.sid));
+      if (req !== state.req) return;
+      state.detail = d;
+      if (!d.events.some((e) => e.seq === state.seq)) {
+        const withFacts = [...d.events].reverse().find((e) => e.facts && Object.keys(e.facts).length);
+        state.seq = withFacts ? withFacts.seq : (d.events.length ? d.events[d.events.length - 1].seq : null);
+      }
+      renderCards(d); renderSequencer(d.sequencer); renderEvents(d); renderFacts(d); renderRules(d);
+    } catch (err) {
+      if (req === state.req) $("evMeta").textContent = "refresh failed: " + err.message;
+    }
+  }
+
+  function select(sid) { state.sid = sid; state.seq = null; refresh(); }
+
+  $("refresh").addEventListener("click", refresh);
+  $("sessSel").addEventListener("change", (e) => select(e.target.value));
+  $("auto").addEventListener("change", (e) => {
+    clearInterval(state.timer);
+    state.timer = e.target.checked ? setInterval(refresh, 5000) : null;
+  });
+  refresh();
+})();
+</script>
+</body>
+</html>
