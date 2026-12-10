@@ -8,6 +8,7 @@ Spec: RL §1.1-§1.8, §2.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import re
 import time
@@ -193,41 +194,70 @@ def validate_condition(condition: Any, text: str = "") -> list[str]:
     return errors
 
 
-# Feature families whose rows differ ONLY in window (RL §2): any of these names with window N means the same
-# count/sum; the table defines it under exactly one name, or not at all (then it is undefined, RL §1.6 item 5).
-_WINDOW_FAMILIES = (
-    (re.compile(r"^f\.out_(?:count|cnt)_(\d+)m$"), {**{n: f"f.out_count_{n}m" for n in (10, 15, 20, 25, 30)}, 60: "f.out_cnt_60m"}, "out_count"),
-    (re.compile(r"^f\.failed(?:_logins)?_(\d+)m$"), {**{n: f"f.failed_logins_{n}m" for n in (20, 30, 45, 60)}, 25: "f.failed_25m"}, "failed_logins"),
-    (re.compile(r"^f\.out_sum_(\d+)m$"), {n: f"f.out_sum_{n}m" for n in (15, 30, 60, 90)}, "out_sum"),
+# --- canonical feature names (RL §2) -------------------------------------------------------------
+# Families whose rows differ only in window and in whether the current event counts. The table names them
+# irregularly (the traps), so an invented name is mapped by MEANING: (family, window, current counts) -> the one
+# real keyword, or undefined:<name> when the table has no such row (RL §1.6 item 5). Real keywords are never changed.
+
+_ALIASES: dict[tuple[str, int, bool], str] = {
+    **{("out_count", n, False): f"f.out_count_{n}m" for n in (10, 15, 20, 25, 30)},
+    ("out_count", 60, False): "f.out_cnt_60m",
+    **{("failed_logins", n, False): f"f.failed_logins_{n}m" for n in (20, 30, 45, 60)},
+    ("failed_logins", 25, False): "f.failed_25m",
+    ("card_count", 5, False): "f.card_cnt_5m",
+    ("card_count", 10, False): "f.card_count_10m",
+    ("card_count", 15, False): "f.card_txn_15m",
+    ("card_count", 30, False): "f.card_30m",
+    **{("out_sum", n, False): f"f.out_sum_{n}m" for n in (15, 30, 60, 90)},
+    ("out_sum", 30, True): "f.out_sum_30m_inc",
+    ("senders", 15, True): "f.senders_15m",
+    ("senders", 30, True): "f.cp_senders_30m",
+    ("senders", 60, True): "f.senders_to_cp_60m",
+    ("senders", 60, False): "f.payers_60m",
+}
+_FAMILY_PATTERNS = (   # (family, invented-name pattern, does "current counts" distinguish rows in this family?)
+    ("out_count", re.compile(r"^f\.out_(?:count|cnt|txn_count|txns|payments?)_(\d+)m(_inc)?$"), False),
+    ("failed_logins", re.compile(r"^f\.(?:failed|failed_logins?|fail(?:ed)?_login(?:s)?|login_fail(?:s|ures)?)_(\d+)m(_inc)?$"), False),
+    ("card_count", re.compile(r"^f\.card(?:_cnt|_count|_txn|_txns|_txn_count|s)?_(\d+)m(_inc)?$"), False),
+    ("out_sum", re.compile(r"^f\.out_sum_(\d+)m(_inc)?$"), True),
+    ("senders", re.compile(r"^f\.(?:senders|cp_senders|senders_to_cp|payers|cp_payers|payers_to_cp)_(\d+)m(_inc)?$"), True),
 )
+# The desk says when the current event counts ("including this one", "this transfer also counts", ...).
+_CURRENT_COUNTS_RE = re.compile(
+    r"\b(?:includ\w*|count\w*|plus)\s+(?:this|the current)\b"
+    r"|\b(?:this|the current)(?:\s+(?:one|event|transfer|payment|cash-out))?\s+(?:also\s+)?(?:counts?|included|too|as well)\b",
+    re.IGNORECASE)
 
 
-def _canonical_fact(fact: Any) -> Any:
+def _canonical_fact(fact: Any, text: str = "") -> Any:
     """Deterministic fixes that need no second LLM call: a bare event path gets its event. prefix
-    (counterparty.bank -> event.counterparty.bank); a window-family name maps to the table's name for that window,
-    or to undefined: when the table has no such window (f.out_count_45m -> undefined:out_count_45m)."""
+    (counterparty.bank -> event.counterparty.bank); an invented window-family name maps through _ALIASES."""
     if type(fact) is not str or fact in VALID_KEYWORDS:
         return fact
     if fact in VALID_EVENT_PATHS:
         return f"event.{fact}"
-    for pattern, by_window, family in _WINDOW_FAMILIES:
+    for family, pattern, current_matters in _FAMILY_PATTERNS:
         if m := pattern.match(fact):
             n = int(m.group(1))
-            return by_window.get(n, f"undefined:{family}_{n}m")
+            current = current_matters and bool(m.group(2) or _CURRENT_COUNTS_RE.search(text))
+            if (real := _ALIASES.get((family, n, current))) is not None:
+                return real
+            suffix = ("_inc" if current else "_excl") if current_matters else ""
+            return f"undefined:{family}_{n}m{suffix}"
     return fact
 
 
-def _normalize(node: Any) -> Any:
+def _normalize(node: Any, text: str = "") -> Any:
     """Canonical fact names (above), and the null value an is_missing leaf ignores if the LLM left it out."""
     if type(node) is dict:
         if "fact" in node:
-            node = {**node, "fact": _canonical_fact(node["fact"])}
+            node = {**node, "fact": _canonical_fact(node["fact"], text)}
             if node.get("op") == "is_missing" and "value" not in node:
                 node["value"] = None
             return node
-        return {k: _normalize(v) for k, v in node.items()}
+        return {k: _normalize(v, text) for k, v in node.items()}
     if type(node) is list:
-        return [_normalize(x) for x in node]
+        return [_normalize(x, text) for x in node]
     return node
 
 
@@ -245,7 +275,7 @@ def _parse_response(raw: str, texts: list[str]) -> tuple[dict[int, dict], dict[i
         if type(row) is dict and type(row.get("i")) is int and 0 <= row["i"] < len(texts) and "when" in row:
             if row["i"] in seen:
                 dup.add(row["i"])
-            seen[row["i"]] = _normalize(row["when"])
+            seen[row["i"]] = _normalize(row["when"], texts[row["i"]])
     valid: dict[int, dict] = {}
     failed: dict[int, str] = {}
     for i in range(len(texts)):
@@ -260,35 +290,51 @@ def _parse_response(raw: str, texts: list[str]) -> tuple[dict[int, dict], dict[i
     return valid, failed
 
 
-def _gemini_timeout(n_texts: int) -> float:
-    """~2.5 s for small rulesets; a little more for big ones (output length grows with the rule count)."""
-    return min(llm.GEMINI_TIMEOUT_S + 0.3 * max(0, n_texts - 2), 3.5)
+# --- LLM attempts -----------------------------------------------------------------------------------
+
+def _try_timeout(n_texts: int) -> float:
+    """First-try cap for a provider that still has a fallback: ~2.5 s, a little more for big rulesets."""
+    return min(llm.FIRST_TRY_S + 0.3 * max(0, n_texts - 2), 3.5)
 
 
-async def _compile_texts(texts: list[str], deadline: float) -> tuple[dict[int, dict], dict[int, str]]:
-    """ONE provider call per attempt for all `texts`, at most 2 attempts (the 2nd only for the texts that failed
-    validation, with the errors in the prompt). Returns (validated `when` by index, error by index)."""
-    pending = list(range(len(texts)))
-    compiled: dict[int, dict] = {}
-    failed: dict[int, str] = {i: "compile budget exhausted" for i in pending}
-    repair: list[str] | None = None
-    for attempt in range(2):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or (attempt and remaining < RETRY_MIN_S):
-            break
-        batch = [texts[i] for i in pending]
-        try:
-            raw = await llm.complete(build_prompt(batch, repair), remaining, gemini_timeout=_gemini_timeout(len(batch)))
-        except llm.LLMError as error:
-            return compiled, {i: f"LLM providers failed ({error})" for i in pending}
-        valid, local_failed = _parse_response(raw, batch)
-        for local, when in valid.items():
-            compiled[pending[local]] = when
-        failed = {pending[local]: msg for local, msg in local_failed.items()}
-        if not failed:
-            break
-        repair = [f"rule [{local}]: {msg}" for local, msg in sorted(local_failed.items())]
-        pending = [pending[local] for local in sorted(local_failed)]
+async def _attempt(texts: list[str], deadline: float, repair: list[str] | None
+                   ) -> tuple[dict[int, dict], dict[int, str], bool]:
+    """ONE provider call for `texts`. Returns (valid by index, errors by index, providers_failed)."""
+    try:
+        raw = await llm.complete(build_prompt(texts, repair), deadline - time.monotonic(),
+                                 try_timeout=_try_timeout(len(texts)))
+    except llm.LLMError as error:
+        return {}, {i: f"LLM providers failed ({error})" for i in range(len(texts))}, True
+    valid, failed = _parse_response(raw, texts)
+    return valid, failed, False
+
+
+async def _compile_texts(texts: list[str], deadline: float, groups: list[int] | None = None
+                         ) -> tuple[dict[int, dict], dict[int, str]]:
+    """Attempt 1: ONE call for all `texts`. Attempt 2 (if >= RETRY_MIN_S left): only the texts that failed validation,
+    with the errors in the prompt, as one call per requesting group, so one session's bad rule (or a reply it broke)
+    never fails another session's rules. Returns (validated `when` by index, error by index)."""
+    if deadline - time.monotonic() <= 0:
+        return {}, {i: "compile budget exhausted" for i in range(len(texts))}
+    compiled, failed, providers_down = await _attempt(texts, deadline, None)
+    if not failed or providers_down or deadline - time.monotonic() < RETRY_MIN_S:
+        return compiled, failed
+    by_group: dict[int, list[int]] = {}
+    for i in sorted(failed):
+        by_group.setdefault(groups[i] if groups else 0, []).append(i)
+
+    async def retry(indices: list[int]) -> None:
+        sub = [texts[i] for i in indices]
+        repair = [f"rule [{local}]: {failed[i]}" for local, i in enumerate(indices)]
+        valid, again, _ = await _attempt(sub, deadline, repair)
+        for local, i in enumerate(indices):
+            if local in valid:
+                compiled[i] = valid[local]
+                failed.pop(i)
+            else:
+                failed[i] = again[local]
+
+    await asyncio.gather(*(retry(indices) for indices in by_group.values()))
     return compiled, failed
 
 
@@ -301,12 +347,15 @@ async def compile_conditions(texts: list[str], deadline: float) -> list[dict]:
 
 
 # --- batching: texts wanted by concurrent compiles (several nights at once) share one LLM call ---------------
+# Isolation: each compile is a group. A failure is only ever reported for the texts that failed; a compile that
+# joined another group's in-flight text and saw it fail re-requests it on its own while budget is left.
 
 BATCH_WINDOW_S = 0.03
 _TEXT_INFLIGHT: dict[str, asyncio.Future] = {}
-_queue: list[str] = []
+_queue: list[tuple[str, int]] = []
 _queue_deadline = float("inf")
 _flush_handle: asyncio.TimerHandle | None = None
+_groups = itertools.count()
 
 
 def _reset_state() -> None:
@@ -320,46 +369,76 @@ def _reset_state() -> None:
     _queue_deadline, _flush_handle = float("inf"), None
 
 
-def _request(texts: list[str], deadline: float) -> list[asyncio.Future]:
-    """A future per text: an in-flight one if another compile already asked for it, else a new one in the next batch."""
+def _request(texts: list[str], deadline: float) -> list[tuple[asyncio.Future, bool]]:
+    """(future, owned) per text: an in-flight future if another compile already asked for the text (owned=False),
+    else a new one queued for the next batch under this call's group (owned=True)."""
     global _queue_deadline, _flush_handle
     loop = asyncio.get_running_loop()
-    futures = []
+    group = next(_groups)
+    out = []
     for text in texts:
         future = _TEXT_INFLIGHT.get(text)
-        if future is None or future.get_loop() is not loop:
-            future = loop.create_future()
-            future.add_done_callback(lambda f: f.cancelled() or f.exception())   # never "exception not retrieved"
-            _TEXT_INFLIGHT[text] = future
-            _queue.append(text)
-            _queue_deadline = min(_queue_deadline, deadline)
-        futures.append(future)
+        if future is not None and future.get_loop() is loop and not future.done():
+            out.append((future, False))
+            continue
+        future = loop.create_future()
+        future.add_done_callback(lambda f: f.cancelled() or f.exception())   # never "exception not retrieved"
+        _TEXT_INFLIGHT[text] = future
+        _queue.append((text, group))
+        _queue_deadline = min(_queue_deadline, deadline)
+        out.append((future, True))
     if _queue and _flush_handle is None:
         _flush_handle = loop.call_later(BATCH_WINDOW_S, _flush)
-    return futures
+    return out
 
 
 def _flush() -> None:
     global _queue_deadline, _flush_handle
-    texts, deadline = list(_queue), _queue_deadline
+    entries, deadline = list(_queue), _queue_deadline
     _queue.clear()
     _queue_deadline, _flush_handle = float("inf"), None
-    asyncio.ensure_future(_run_batch(texts, deadline))
+    asyncio.ensure_future(_run_batch(entries, deadline))
 
 
-async def _run_batch(texts: list[str], deadline: float) -> None:
+async def _run_batch(entries: list[tuple[str, int]], deadline: float) -> None:
+    texts = [text for text, _ in entries]
     try:
-        compiled, failed = await _compile_texts(texts, deadline)
+        compiled, failed = await _compile_texts(texts, deadline, [group for _, group in entries])
     except Exception as error:                     # never leave a waiter hanging
         compiled, failed = {}, {i: type(error).__name__ for i in range(len(texts))}
     for i, text in enumerate(texts):
-        future = _TEXT_INFLIGHT.pop(text, None)
+        future = _TEXT_INFLIGHT.get(text)
         if i in compiled:
             _RULE_CACHE[text] = compiled[i]
-            if future is not None and not future.done():
+        if future is not None and not future.done():
+            if _TEXT_INFLIGHT.get(text) is future:
+                del _TEXT_INFLIGHT[text]
+            if i in compiled:
                 future.set_result(compiled[i])
-        elif future is not None and not future.done():
-            future.set_exception(CompileError(failed.get(i, "not compiled")))
+            else:
+                future.set_exception(CompileError(failed.get(i, "not compiled")))
+
+
+async def _conditions(texts: list[str], deadline: float) -> dict[str, dict]:
+    """Validated `when` per text, via the batcher. Raises CompileError for a text this compile cannot get."""
+    out: dict[str, dict] = {}
+    pending = [(text, *pair) for text, pair in zip(texts, _request(texts, deadline))]
+    results = await asyncio.gather(*(asyncio.shield(future) for _, future, _ in pending), return_exceptions=True)
+    retry = []
+    for (text, _, owned), result in zip(pending, results):
+        if not isinstance(result, BaseException):
+            out[text] = result
+        elif owned or not isinstance(result, CompileError):
+            raise result
+        else:
+            retry.append(text)                       # another compile's batch failed it: try once on our own
+    if retry:
+        if deadline - time.monotonic() < RETRY_MIN_S:
+            raise CompileError("shared compile failed and no budget left to retry")
+        futures = [future for future, _ in _request(retry, deadline)]
+        for text, when in zip(retry, await asyncio.gather(*(asyncio.shield(f) for f in futures))):
+            out[text] = when
+    return out
 
 
 async def _compile_uncached(ruleset_json: dict) -> CompiledRuleset:
@@ -369,8 +448,7 @@ async def _compile_uncached(ruleset_json: dict) -> CompiledRuleset:
     whens = {rule["text"]: _RULE_CACHE[rule["text"]] for rule in enabled if rule["text"] in _RULE_CACHE}
     misses = list(dict.fromkeys(rule["text"] for rule in enabled if rule["text"] not in whens))
     if misses:
-        for text, future in zip(misses, _request(misses, deadline)):
-            whens[text] = await asyncio.shield(future)                 # raises CompileError
+        whens.update(await _conditions(misses, deadline))
     default = ruleset_json["default"]
     return CompiledRuleset(ruleset_json["version"], default["decision"], default["reason"], [
         CompiledRule(rule["id"], rule["priority"], True, whens[rule["text"]], *outcome)
@@ -379,7 +457,7 @@ async def _compile_uncached(ruleset_json: dict) -> CompiledRuleset:
 
 async def compile_ruleset(ruleset_json: dict) -> CompiledRuleset:
     """Compile the enabled rules (RL §1.1). Caches: exact ruleset, exact rule text. Concurrent compiles share
-    in-flight work and batch their uncached texts into one LLM call. Raises CompileError."""
+    in-flight work and batch their uncached texts into one LLM call, isolated per compile. Raises CompileError."""
     key = json.dumps(ruleset_json, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     if (cached := _RULESET_CACHE.get(key)) is not None:
         return cached

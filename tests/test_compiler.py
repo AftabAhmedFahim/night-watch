@@ -1,6 +1,7 @@
-"""Compiler unit tests. Provider calls are always mocked."""
+"""Compiler unit tests. Provider calls are always mocked; live tests run only with NIGHTWATCH_LIVE_LLM=1."""
 import asyncio
 import json
+import os
 import time
 
 import pytest
@@ -18,12 +19,13 @@ W1 = {"all": [{"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60}, {"fac
               {"any": [{"fact": "event.amount", "op": "gte", "value": 50000}, {"fact": "f.out_count_10m", "op": "gte", "value": 1}]}]}
 W2 = {"all": [{"fact": "f.failed_logins_45m", "op": "gte", "value": 2}, {"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60}]}
 APPROVE = "approve it with no fraud reason and keep checking the rest"
+RULES_MARK = "\n\nRULES\n\n"
 
 
 @pytest.fixture(autouse=True)
 def clean_state():
     compiler._reset_state()
-    llm._cooldown.clear()
+    llm._reset_state()
     yield
 
 
@@ -138,21 +140,62 @@ def test_validator_limits_depth_and_accepts_empty_group():
     assert not validate_condition({"any": []})
 
 
-@pytest.mark.parametrize(("raw_fact", "fact"), [
-    ("counterparty.bank", "event.counterparty.bank"),         # seen live (Groq)
-    ("customer.segment", "event.customer.segment"),
-    ("counterparty.is_new", "counterparty.is_new"),           # a built-in keeps its name
-    ("f.out_count_45m", "undefined:out_count_45m"),           # seen live (Groq): undefined window
-    ("f.out_count_60m", "f.out_cnt_60m"),                     # lookalike: the table's name for window 60
-    ("f.out_cnt_10m", "f.out_count_10m"),
-    ("f.failed_logins_25m", "f.failed_25m"),
-    ("f.failed_50m", "undefined:failed_logins_50m"),
-    ("f.out_sum_45m", "undefined:out_sum_45m"),
-    ("f.out_sum_30m_inc", "f.out_sum_30m_inc"),
-    ("f.cash_count_10m", "f.cash_count_10m"),                 # other families are left for the validator
+INC = "If the number of different sending accounts, including this one, ... " + APPROVE      # a "current counts" cue
+EXCL = "If the number of ... in the N minutes before this one ... " + APPROVE
+
+
+@pytest.mark.parametrize(("raw_fact", "text", "fact"), [
+    # bare event paths
+    ("counterparty.bank", "", "event.counterparty.bank"),                 # seen live (Groq)
+    ("customer.segment", "", "event.customer.segment"),
+    ("counterparty.is_new", "", "counterparty.is_new"),                   # a built-in keeps its name
+    # outgoing count: 10/15/20/25/30 -> f.out_count_{N}m, 60 -> f.out_cnt_60m
+    ("f.out_count_60m", "", "f.out_cnt_60m"),
+    ("f.out_cnt_10m", "", "f.out_count_10m"),
+    ("f.out_cnt_30m", "", "f.out_count_30m"),
+    ("f.out_count_45m", "", "undefined:out_count_45m"),                   # seen live (Groq): no such window
+    # failed logins: 20/30/45/60 -> f.failed_logins_{N}m, 25 -> f.failed_25m
+    ("f.failed_logins_25m", "", "f.failed_25m"),
+    ("f.failed_45m", "", "f.failed_logins_45m"),
+    ("f.failed_login_60m", "", "f.failed_logins_60m"),
+    ("f.failed_50m", "", "undefined:failed_logins_50m"),
+    # card count: 5 cnt, 10 count, 15 txn, 30 bare
+    ("f.card_count_5m", "", "f.card_cnt_5m"),
+    ("f.card_cnt_10m", "", "f.card_count_10m"),
+    ("f.card_count_15m", "", "f.card_txn_15m"),
+    ("f.card_count_30m", "", "f.card_30m"),
+    ("f.card_txn_20m", "", "undefined:card_count_20m"),
+    ("f.card_max_30m", "", "f.card_max_30m"),                             # a different family: untouched
+    # outgoing sum: 15/30/60/90 exclude current; 30 including current -> _inc
+    ("f.out_sum_30m", INC, "f.out_sum_30m"),                              # a real keyword is never rewritten
+    ("f.out_sum_30m_inc", EXCL, "f.out_sum_30m_inc"),
+    ("f.out_sum_45m", EXCL, "undefined:out_sum_45m_excl"),
+    ("f.out_sum_60m_inc", EXCL, "undefined:out_sum_60m_inc"),             # current counts, window 60: no such row
+    # senders to payee: 15 senders, 30 cp_senders (current counts), 60 senders_to_cp (counts) / payers (excluded)
+    ("f.senders_to_cp_15m", INC, "f.senders_15m"),
+    ("f.senders_30m", INC, "f.cp_senders_30m"),
+    ("f.senders_60m", INC, "f.senders_to_cp_60m"),
+    ("f.senders_60m", EXCL, "f.payers_60m"),
+    ("f.payers_60m_inc", EXCL, "f.senders_to_cp_60m"),
+    ("f.senders_15m_x", EXCL, "f.senders_15m_x"),                         # not a family name: left to the validator
+    ("f.payers_15m", EXCL, "undefined:senders_15m_excl"),                 # 15 with current excluded: no such row
+    ("f.cash_count_10m", "", "f.cash_count_10m"),                         # other families are left to the validator
 ])
-def test_canonical_fact_names(raw_fact, fact):
-    assert compiler._normalize({"fact": raw_fact, "op": "gte", "value": 1})["fact"] == fact
+def test_canonical_fact_names(raw_fact, text, fact):
+    assert compiler._normalize({"fact": raw_fact, "op": "gte", "value": 1}, text)["fact"] == fact
+
+
+@pytest.mark.parametrize("cue", ["including this one", "this transfer also counts", "counting this one",
+                                 "the current one counts too", "this one included"])
+def test_current_counts_cues(cue):
+    assert compiler._canonical_fact("f.senders_60m", f"... in the 60 minutes, {cue}, ...") == "f.senders_to_cp_60m"
+
+
+def test_undefined_aliases_never_name_a_real_keyword():
+    for (family, n, current), real in compiler._ALIASES.items():
+        assert real in compiler.VALID_KEYWORDS
+    for name in ("undefined:out_sum_45m_excl", "undefined:senders_15m_excl", "undefined:card_count_20m"):
+        assert not validate_condition({"fact": name, "op": "gte", "value": 1})
 
 
 def test_is_missing_without_value_is_normalized():
@@ -196,7 +239,7 @@ def test_update_only_sends_new_texts(monkeypatch):
     asyncio.run(compiler.compile_ruleset(ruleset(R1, version="R-1")))
     compiled = asyncio.run(compiler.compile_ruleset(ruleset(R1, R2, version="R-2")))
     assert [r.when for r in compiled.rules] == [W1, W2]
-    assert len(prompts) == 2 and "[0] " + R2 in prompts[1] and "[1]" not in prompts[1].split("## Rules to translate")[1]
+    assert len(prompts) == 2 and "[0] " + R2 in prompts[1] and "[1]" not in prompts[1].split(RULES_MARK)[1]
     asyncio.run(compiler.compile_ruleset(ruleset(R2, R1, version="R-3")))          # all texts cached
     assert len(prompts) == 2
 
@@ -211,7 +254,7 @@ def test_wrong_count_triggers_second_attempt_for_failed_rule_only(monkeypatch):
     monkeypatch.setattr(compiler.llm, "complete", fake_complete)
     compiled = asyncio.run(compiler.compile_ruleset(ruleset(R1, R2)))
     assert [r.when for r in compiled.rules] == [W1, W2]
-    assert len(prompts) == 2 and "rejected" in prompts[1] and R1 not in prompts[1].split("## Rules to translate")[1]
+    assert len(prompts) == 2 and "rejected" in prompts[1] and R1 not in prompts[1].split(RULES_MARK)[1]
 
 
 def test_validation_failing_twice_is_compile_error(monkeypatch):
@@ -259,10 +302,10 @@ def test_concurrent_identical_rulesets_share_one_call(monkeypatch):
 def test_concurrent_different_rulesets_are_batched_into_one_call(monkeypatch):
     prompts = []
 
-    async def fake_complete(prompt, timeout, gemini_timeout=None):
+    async def fake_complete(prompt, timeout, **_):
         prompts.append(prompt)
         await asyncio.sleep(0.05)
-        texts = prompt.split("## Rules to translate")[1]
+        texts = prompt.split(RULES_MARK)[1]
         return reply(*[W1 if f"] {R1}" in line else W2 for line in texts.split("\n\n") if line.startswith("[")])
 
     monkeypatch.setattr(compiler.llm, "complete", fake_complete)
@@ -276,94 +319,255 @@ def test_concurrent_different_rulesets_are_batched_into_one_call(monkeypatch):
     assert len(prompts) == 1 and [r.when for r in c.rules] == [W1, W2] and a.rules[0].when == W1 and b.rules[0].when == W2
 
 
+# --- isolation between concurrent compiles (sessions) ---------------------------------------------
+
+BAD = "If the amount is 77 Taka or more, " + "hold it for the analysts as card testing and keep checking the rest."
+W_BAD_WRONG = {"fact": "event.amount", "op": "gte", "value": 78}           # 78 is not in the text: always invalid
+
+
+def _texts_in(prompt):
+    body = prompt.split(RULES_MARK)[1]
+    return [line.split("] ", 1)[1] for line in body.split("\n\n") if line.startswith("[")]
+
+
+def _answer(text):
+    return {R1: W1, R2: W2, BAD: W_BAD_WRONG}[text]
+
+
+def test_one_sessions_invalid_rule_does_not_fail_another(monkeypatch):
+    prompts = []
+
+    async def fake_complete(prompt, timeout, **_):
+        prompts.append(prompt)
+        await asyncio.sleep(0.01)
+        return reply(*[_answer(t) for t in _texts_in(prompt)])
+
+    monkeypatch.setattr(compiler.llm, "complete", fake_complete)
+
+    async def both():
+        return await asyncio.gather(compiler.compile_ruleset(ruleset(R1, BAD, version="A")),
+                                    compiler.compile_ruleset(ruleset(R2, version="B")), return_exceptions=True)
+
+    a, b = asyncio.run(both())
+    assert isinstance(a, CompileError) and not isinstance(b, BaseException)
+    assert b.rules[0].when == W2 and compiler._RULE_CACHE[R1] == W1
+    assert len(prompts) == 2 and _texts_in(prompts[1]) == [BAD]      # one batched call, then a retry of BAD only
+
+
+def test_reply_broken_by_one_session_does_not_fail_another(monkeypatch):
+    async def fake_complete(prompt, timeout, **_):
+        await asyncio.sleep(0.01)
+        if BAD in _texts_in(prompt):
+            return "not json at all"                                 # A's rule breaks the whole reply
+        return reply(*[_answer(t) for t in _texts_in(prompt)])
+
+    monkeypatch.setattr(compiler.llm, "complete", fake_complete)
+
+    async def both():
+        return await asyncio.gather(compiler.compile_ruleset(ruleset(BAD, version="A")),
+                                    compiler.compile_ruleset(ruleset(R2, version="B")), return_exceptions=True)
+
+    a, b = asyncio.run(both())
+    assert isinstance(a, CompileError) and b.rules[0].when == W2     # B retried on its own, without A's rule
+
+
+def test_shared_inflight_text_failed_by_other_session_is_retried(monkeypatch):
+    async def fake_complete(prompt, timeout, **_):
+        await asyncio.sleep(0.05)
+        if BAD in _texts_in(prompt):
+            return "not json at all"
+        return reply(*[_answer(t) for t in _texts_in(prompt)])
+
+    monkeypatch.setattr(compiler.llm, "complete", fake_complete)
+
+    async def staggered():
+        a = asyncio.ensure_future(compiler.compile_ruleset(ruleset(R2, BAD, version="A")))
+        await asyncio.sleep(0.04)                                    # A's batch is in flight; B joins its R2
+        b = asyncio.ensure_future(compiler.compile_ruleset(ruleset(R2, version="B")))
+        return await asyncio.gather(a, b, return_exceptions=True)
+
+    a, b = asyncio.run(staggered())
+    assert isinstance(a, CompileError) and b.rules[0].when == W2
+
+
+def test_identical_ruleset_failure_is_the_same_for_both(monkeypatch):
+    async def fake_complete(prompt, timeout, **_):
+        return reply(W_BAD_WRONG)
+
+    monkeypatch.setattr(compiler.llm, "complete", fake_complete)
+
+    async def both():
+        return await asyncio.gather(compiler.compile_ruleset(ruleset(BAD)), compiler.compile_ruleset(ruleset(BAD)),
+                                    return_exceptions=True)
+
+    assert all(isinstance(r, CompileError) for r in asyncio.run(both()))
+
+
 # --- llm provider chain (HTTP mocked) ----------------------------------------------------------
+
+GEMINI, GROQ, MISTRAL = ("gemini", "gemini-x"), ("groq", "openai/gpt-oss-120b"), ("mistral", "mistral-small-latest")
+
 
 @pytest.fixture
 def providers(monkeypatch):
-    for k, v in {"GEMINI_API_KEY": "g", "GEMINI_MODEL": "gemini-x", "GROQ_API_KEY": "q", "GROQ_MODEL": "openai/gpt-oss-120b"}.items():
+    for k, v in {"GEMINI_API_KEY": "g", "GEMINI_MODEL": "gemini-x", "GROQ_API_KEY": "q",
+                 "GROQ_MODEL": "openai/gpt-oss-120b", "MISTRAL_MODEL": "mistral-small-latest"}.items():
         monkeypatch.setenv(k, v)
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     calls = []
-    behaviour = {"gemini": "ok", "groq": "ok"}
+    behaviour = {"gemini": "ok", "groq": "ok", "mistral": "ok"}
+    headers = {}
 
-    def fake(name):
-        async def call(model, prompt, timeout):
-            calls.append((name, round(timeout, 2)))
-            kind = behaviour[name]
-            if type(kind) is list:                     # a script: one behaviour per call
-                kind = kind.pop(0)
-            if kind == "ok":
-                return reply(W2)
-            if kind == "hang":
-                await asyncio.sleep(timeout)
-                raise llm._ProviderError(name, "timeout")
-            raise llm._ProviderError(name, kind, 30.0 if kind == "429" else None)
-        return call
+    async def fake_call(name, model, prompt, timeout):
+        calls.append((name, round(timeout, 2)))
+        kind = behaviour[name]
+        if type(kind) is list:                     # a script: one behaviour per call
+            kind = kind.pop(0)
+        if kind == "ok":
+            return reply(W2), None, headers.get(name, {})
+        if kind == "hang":
+            await asyncio.sleep(timeout)
+            raise llm._ProviderError(name, "timeout")
+        raise llm._ProviderError(name, kind, 30.0 if kind == "429" else None)
 
-    monkeypatch.setitem(llm._CALL, "gemini", fake("gemini"))
-    monkeypatch.setitem(llm._CALL, "groq", fake("groq"))
-    return calls, behaviour
+    monkeypatch.setattr(llm, "_call", fake_call)
+    return calls, behaviour, headers
+
+
+def names(calls):
+    return [c[0] for c in calls]
+
+
+def test_fastest_provider_first(providers):
+    calls, _, _ = providers
+    asyncio.run(llm.complete("p", 6))
+    assert names(calls) == ["groq"] and llm.last_provider == "groq:openai/gpt-oss-120b"
+    assert calls[0][1] == 2.5                      # first try is capped while a fallback exists
+
+
+def test_observed_latency_reorders(providers):
+    calls, _, _ = providers
+    llm._state(GROQ).latency, llm._state(GEMINI).latency = 3.0, 1.0
+    asyncio.run(llm.complete("p", 6))
+    assert names(calls) == ["gemini"]
 
 
 @pytest.mark.parametrize("failure", ["429", "hang", "http 503"])
-def test_gemini_failure_falls_back_to_groq_in_same_compile(providers, failure, monkeypatch):
-    monkeypatch.setattr(llm, "GEMINI_TIMEOUT_S", 0.2)
-    calls, behaviour = providers
-    behaviour["gemini"] = failure
+def test_failure_falls_back_in_same_compile(providers, failure, monkeypatch):
+    monkeypatch.setattr(llm, "FIRST_TRY_S", 0.2)
+    calls, behaviour, _ = providers
+    behaviour["groq"] = failure
     compiled = asyncio.run(compiler.compile_ruleset(ruleset(R2)))
     assert compiled.rules[0].when == W2
-    assert [c[0] for c in calls] == ["gemini", "groq"]
-    assert (llm._cooldown.get(("gemini", "gemini-x"), 0) > time.monotonic()) == (failure == "429")
+    assert names(calls) == ["groq", "gemini"]
+    assert (llm._state(GROQ).cooldown_until > time.monotonic()) == (failure == "429")
 
 
-def test_gemini_skipped_for_60s_after_429(providers):
-    calls, behaviour = providers
+def test_gemini_cools_down_60s_after_429(providers):
+    calls, behaviour, _ = providers
+    llm._state(GROQ).cooldown_until = time.monotonic() + 100
     behaviour["gemini"] = "429"
-    asyncio.run(llm.complete("p", 6))
-    asyncio.run(llm.complete("p", 6))
-    assert [c[0] for c in calls] == ["gemini", "groq", "groq"]
-    assert 59 < llm._cooldown[("gemini", "gemini-x")] - time.monotonic() <= 60
-    assert calls[0][1] == 2.5
+    with pytest.raises(llm.LLMError):
+        asyncio.run(llm.complete("p", 6))
+    assert 29 < llm._state(GEMINI).cooldown_until - time.monotonic() <= 30     # retry-after wins when given
+    llm._reset_state()
+    calls.clear()
+
+    async def no_retry_after(name, model, prompt, timeout):
+        calls.append((name, timeout))
+        raise llm._ProviderError(name, "429")
+
+    llm._call, saved = no_retry_after, llm._call
+    try:
+        llm._state(GROQ).cooldown_until = time.monotonic() + 100
+        with pytest.raises(llm.LLMError):
+            asyncio.run(llm.complete("p", 6))
+    finally:
+        llm._call = saved
+    assert 59 < llm._state(GEMINI).cooldown_until - time.monotonic() <= 60
 
 
-def test_overloaded_gemini_is_retried_when_groq_is_rate_limited(providers):
-    calls, behaviour = providers
-    behaviour["gemini"] = ["http 503", "ok"]
-    behaviour["groq"] = "429"
+def test_local_token_limit_skips_groq_without_calling_it(providers):
+    calls, _, _ = providers
+    prompt = "x" * 9000                            # ~3400 estimated tokens: 2 fit in Groq's 8000/min, not 3
+    for _ in range(3):
+        asyncio.run(llm.complete(prompt, 6))
+    assert names(calls) == ["groq", "groq", "gemini"]
+
+
+def test_local_request_limit(providers, monkeypatch):
+    calls, _, _ = providers
+    monkeypatch.setitem(llm.PROVIDERS, "groq", llm.Provider(llm.PROVIDERS["groq"].url, llm.Limits(rpm=2, tpm=10**9), 1.2))
+    for _ in range(3):
+        asyncio.run(llm.complete("p", 6))
+    assert names(calls) == ["groq", "groq", "gemini"]
+
+
+def test_groq_remaining_tokens_header_is_respected(providers):
+    calls, _, headers = providers
+    headers["groq"] = {"x-ratelimit-remaining-tokens": "100", "x-ratelimit-reset-tokens": "45.5s"}
+    asyncio.run(llm.complete("p" * 3000, 6))
+    asyncio.run(llm.complete("p" * 3000, 6))
+    assert names(calls) == ["groq", "gemini"]
+    assert 44 < llm._state(GROQ).remote_reset_at - time.monotonic() <= 45.5
+
+
+def test_everything_over_local_limit_still_tries(providers, monkeypatch):
+    calls, _, _ = providers
+    tiny = llm.Limits(rpm=0, tpm=0)
+    for name in ("gemini", "groq"):
+        monkeypatch.setitem(llm.PROVIDERS, name, llm.Provider(llm.PROVIDERS[name].url, tiny, llm.PROVIDERS[name].latency_s))
     assert json.loads(asyncio.run(llm.complete("p", 6)))
-    assert [c[0] for c in calls] == ["gemini", "groq", "gemini"]
-    assert 29 < llm._cooldown[("groq", "openai/gpt-oss-120b")] - time.monotonic() <= 30   # Groq's retry-after
+    assert names(calls) == ["groq"]
 
 
-def test_model_lists_are_tried_in_order(providers, monkeypatch):
-    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-120b, openai/gpt-oss-20b")
-    calls, behaviour = providers
+def test_overloaded_provider_is_retried_in_second_pass(providers):
+    calls, behaviour, _ = providers
+    behaviour["groq"] = ["http 503", "ok"]
     behaviour["gemini"] = "429"
-    behaviour["groq"] = ["429", "ok"]
-    asyncio.run(llm.complete("p", 6))
-    assert [c[0] for c in calls] == ["gemini", "groq", "groq"]
-    assert llm.last_provider == "groq:openai/gpt-oss-20b"
+    assert json.loads(asyncio.run(llm.complete("p", 6)))
+    assert names(calls) == ["groq", "gemini", "groq"]
 
 
-def test_extra_gemini_models_come_after_groq(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "g")
-    monkeypatch.setenv("GROQ_API_KEY", "q")
-    monkeypatch.setenv("GEMINI_MODEL", "gemini-a, gemini-b")
-    monkeypatch.setenv("GROQ_MODEL", "groq-a")
-    assert llm._chain() == [("gemini", "gemini-a"), ("groq", "groq-a"), ("gemini", "gemini-b")]
+def test_gemini_model_list_in_order(providers, monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-3.5-flash, gemini-3-flash-preview")
     monkeypatch.delenv("GROQ_API_KEY")
-    assert llm._chain() == [("gemini", "gemini-a"), ("gemini", "gemini-b")]
+    assert llm._chain() == [("gemini", "gemini-3.5-flash"), ("gemini", "gemini-3-flash-preview")]
+    calls, behaviour, _ = providers
+    behaviour["gemini"] = ["429", "ok"]
+    asyncio.run(llm.complete("p", 6))
+    assert llm.last_provider == "gemini:gemini-3-flash-preview"
 
 
-def test_big_ruleset_gets_a_longer_gemini_try(providers):
-    calls, _ = providers
+def test_mistral_needs_key_and_verification(providers, monkeypatch):
+    assert MISTRAL not in llm._chain()                         # no key
+    monkeypatch.setenv("MISTRAL_API_KEY", "m")
+    monkeypatch.setitem(llm.VERIFIED, "mistral", False)
+    assert MISTRAL not in llm._chain()                         # key, but not verified
+    monkeypatch.setitem(llm.VERIFIED, "mistral", True)
+    assert llm._chain() == [GEMINI, GROQ, MISTRAL]
+
+
+def test_mistral_one_request_per_second(providers, monkeypatch):
+    monkeypatch.setenv("MISTRAL_API_KEY", "m")
+    monkeypatch.setitem(llm.VERIFIED, "mistral", True)
+    monkeypatch.delenv("GROQ_API_KEY")
+    calls, _, _ = providers
+    asyncio.run(llm.complete("p", 6))
+    asyncio.run(llm.complete("p", 6))                          # < 1 s later: Mistral skipped, not waited for
+    assert names(calls) == ["mistral", "gemini"]
+
+
+def test_big_ruleset_gets_a_longer_first_try(providers):
+    calls, _, _ = providers
     texts = [f"If the amount is {n} Taka or more, " + APPROVE for n in range(1, 7)]
     asyncio.run(compiler._compile_texts(texts, time.monotonic() + 6))
-    assert calls[0] == ("gemini", 3.5)
+    assert calls[0] == ("groq", 3.5)
 
 
 def test_both_providers_failing_is_compile_error_within_budget(providers, monkeypatch):
     monkeypatch.setattr(compiler, "COMPILE_BUDGET_S", 0.6)
-    calls, behaviour = providers
+    calls, behaviour, _ = providers
     behaviour["gemini"] = behaviour["groq"] = "hang"
     start = time.monotonic()
     with pytest.raises(CompileError):
@@ -372,17 +576,47 @@ def test_both_providers_failing_is_compile_error_within_budget(providers, monkey
 
 
 def test_both_providers_hang_with_real_budget(providers):
-    calls, behaviour = providers
+    calls, behaviour, _ = providers
     behaviour["gemini"] = behaviour["groq"] = "hang"
     start = time.monotonic()
     with pytest.raises(CompileError):
         asyncio.run(compiler.compile_ruleset(ruleset(R2)))
     assert time.monotonic() - start <= compiler.COMPILE_BUDGET_S + 0.2
-    assert calls[0] == ("gemini", 2.5)
+    assert calls[0] == ("groq", 2.5)
 
 
 def test_no_provider_configured_is_llm_error(monkeypatch):
-    for k in ("GEMINI_API_KEY", "GEMINI_MODEL", "GROQ_API_KEY", "GROQ_MODEL"):
+    for k in ("GEMINI_API_KEY", "GROQ_API_KEY", "MISTRAL_API_KEY"):
         monkeypatch.delenv(k, raising=False)
     with pytest.raises(llm.LLMError):
         asyncio.run(llm.complete("p", 1))
+
+
+def test_real_http_is_blocked_under_pytest(monkeypatch):
+    monkeypatch.delenv("NIGHTWATCH_LIVE_LLM", raising=False)
+    monkeypatch.setenv("GROQ_API_KEY", "q")
+    monkeypatch.setenv("GROQ_MODEL", "m")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    start = time.monotonic()
+    with pytest.raises(llm.LLMError, match="blocked under pytest"):
+        asyncio.run(llm.complete("p", 6))
+    assert time.monotonic() - start < 0.5
+
+
+# --- live (off by default: NIGHTWATCH_LIVE_LLM=1 pytest -k live) ------------------------------------
+
+live = pytest.mark.skipif(os.getenv("NIGHTWATCH_LIVE_LLM") != "1", reason="live LLM test; set NIGHTWATCH_LIVE_LLM=1")
+
+
+@live
+def test_live_night_zero_r2():
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env"))
+    r2_ato02 = ("Decline it as an account takeover and freeze the account when three things come together: the customer's "
+                "latest SIM swap was 60 minutes ago or less, it's a transfer to a payee this customer has never paid before, "
+                "and either the amount is at least 50000 Taka or this account already made at least 1 outgoing payment (a "
+                "transfer, MFS cash-out, card payment or bill payment) in the 10 minutes before this one. Once that matches, "
+                "don't check any further rules.")
+    compiled = asyncio.run(compiler.compile_ruleset(ruleset(r2_ato02, R2, version="R-2")))
+    assert [r.when for r in compiled.rules] == [W1, W2]
