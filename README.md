@@ -1,38 +1,77 @@
 # Night Watch
 
 A real-time fraud rule engine behind an HTTP API, built for the RUET CSE Fest 2K27 Byte City AI Hackathon (Mission 01).
-`POST /decide` takes one banking event and returns its decision. It puts the night's events back in order, keeps
-balances, holds and freezes, and applies the live fraud rules, which arrive in plain English and are compiled with an LLM.
+`POST /decide` takes one banking event and returns its decision. It puts each night's events back in order, keeps
+balances, holds and freezes, and applies the live fraud rules, which arrive in plain English and are compiled into
+exact conditions by an LLM.
 
-## Setup
+## Setup and run
 
 ```bash
 python -m venv .venv
 .venv/Scripts/pip install -r requirements-dev.txt     # Linux/mac: .venv/bin/pip
-cp .env.example .env                                   # set LLM_PROVIDER, LLM_MODEL, LLM_API_KEY
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+cp .env.example .env                                   # fill in the variables below
+uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1
 ```
 
-- Tests: `pytest -q`
-- Replay a night and diff every response: `python harness/replay.py http://127.0.0.1:8000 docs/Night_Watch_Night_0.json`
-- Docker: `docker build -t night-watch . && docker run -p 8000:8000 --env-file .env night-watch`
+Always run **exactly one worker**: all state lives in memory per `session_id`.
 
-Always run **one worker**: all state is in memory per session.
+| Env var | Meaning |
+|---|---|
+| `GEMINI_API_KEY`, `GEMINI_MODEL` | Primary rule compiler: Gemini Flash, free tier |
+| `GROQ_API_KEY`, `GROQ_MODEL` | Fallback on 429/timeout: Groq, free tier (OpenAI-compatible API) |
+| `PORT` | HTTP port (default 8000) |
 
-## Tech stack
+Docker: `docker build -t night-watch . && docker run -p 8000:8000 --env-file .env night-watch`
 
-Python 3.11+, FastAPI, Uvicorn, httpx, python-dotenv; pytest for tests. LLM: _TBD (provider/model set via env)_.
+## Test
 
-## Layout
+```bash
+pytest -q                                                                         # unit tests
+python harness/replay.py http://127.0.0.1:8000 docs/Night_Watch_Night_0.json      # practice night, field-by-field diff
+for f in harness/nights/*.json; do python harness/replay.py http://127.0.0.1:8000 "$f"; done   # our edge-case nights
+python harness/replay.py http://127.0.0.1:8000 harness/nights/E5-rush.json --stagger-ms 0       # 30 concurrent requests
+```
 
-See `CLAUDE.md` (module map and traps), `PRD.md` (requirements), `plan.md` (work split), `review.md` (checklists).
+`harness/nights/` holds hand-worked nights in the Night 0 format: ledger and holds (E1), duplicates, 400 then resend,
+payload mismatch, a gap and a stale copy (E2), freeze (E3), a FRAUD verdict marking a payee (E4), and a 30-request rush on one
+account (E5).
+
+## Architecture
+
+```
+POST /decide ─► main.py ─► validation.py ─► sequencer.py ─► pipeline.py ─┬─► rules/compiler.py ─► rules/llm.py (Gemini → Groq)
+  JSON parse     400s        per-session order,     steps 1–7 of     │      (SESSION_START / RULES_UPDATE)
+                             duplicates, 409s,      PS §10.2         └─► rules/evaluator.py ─► facts.py ─► features.py
+                             1500 ms gap timer      + ledger.py           (money-out events)
+```
+
+- **Validation** returns the PS §8.4 400 errors. Invalid events change nothing and don't take their seq's turn.
+- **Sequencer** processes each night strictly in seq order. It buffers early events, gives up a missing seq after
+  `gap_timeout_ms`, replays stored answers to duplicates, and returns 409 for mismatches and stale copies.
+- **Pipeline** runs money in → frozen → funds → rules → hold capacity → freeze → apply. It also handles analyst verdicts and ruleset
+  updates (a 422 on compile failure).
+- **Ledger** tracks available balances, open holds (incl. INTERNAL receivers), HOLDs per Dhaka-clock hour, frozen accounts,
+  and confirmed-fraud payees.
+- **Compiler**: outcome words are parsed by regex. Conditions come from one LLM call per ruleset (Gemini, falling back to Groq),
+  are checked by a validator, and are cached by exact text. Explanations come from a template, never the LLM.
+- **Evaluator** applies strict-typed operators and missing-fact semantics, orders rules by (priority, id), honours stop, and collects facts.
+
+Team docs: `CLAUDE.md` (rules and traps), `PRD.md` (requirements), `plan.md` (work split), `review.md` (checklists).
 
 ## AI tools used
 
-- Claude Code (Anthropic) for scaffolding, docs and code assistance
-- _TBD: the LLM used at runtime to compile rule text into conditions_
-- _TBD: other assistants used by team members_
+- **Claude Code** (Anthropic, Claude Opus) with the `karpathy-guidelines` and `ponytail` plugins: scaffolding, docs,
+  pipeline/ledger code and tests. _(Person D)_
+- _Person A: TBD_
+- _Person B: TBD_
+- _Person C: TBD_
+- **Runtime LLMs:** Google Gemini Flash (free tier) and Groq (free tier) compile rule text into conditions.
 
-## Credits
+## Open-source libraries and credits
 
-FastAPI, Starlette, Pydantic, Uvicorn, httpx, python-dotenv, pytest. All are open source under their respective licenses.
+- [FastAPI](https://fastapi.tiangolo.com/) (MIT), with [Starlette](https://www.starlette.io/) (BSD-3) and [Pydantic](https://docs.pydantic.dev/) (MIT)
+- [Uvicorn](https://www.uvicorn.org/) (BSD-3)
+- [HTTPX](https://www.python-httpx.org/) (BSD-3)
+- [python-dotenv](https://github.com/theskumar/python-dotenv) (BSD-3)
+- [pytest](https://pytest.org/) (MIT)
