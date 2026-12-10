@@ -5,6 +5,7 @@ Run: uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1
 from __future__ import annotations
 
 import json
+import logging
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
@@ -17,6 +18,7 @@ from app.session import store  # noqa: E402
 from app.types import Event, error_body  # noqa: E402
 from app.validation import validate  # noqa: E402
 
+log = logging.getLogger("night-watch.main")
 app = FastAPI()
 
 
@@ -30,12 +32,16 @@ async def decide(request: Request):
     raw = await request.body()
     try:
         body = json.loads(raw)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):   # RecursionError: absurdly deep nesting
         return JSONResponse(error_body("MALFORMED_JSON"), status_code=400)
     if not isinstance(body, dict):
         return JSONResponse(error_body("MALFORMED_JSON"), status_code=400)
 
-    err = validate(body, store)
+    try:
+        err = validate(body, store)
+    except Exception:   # safety net: a field shape validation did not foresee is a bad field, never a 500
+        log.exception("validation crashed")
+        err = 400, "INVALID_FIELD"
     if err:
         status, code = err
         return JSONResponse(error_body(code), status_code=status)

@@ -63,6 +63,11 @@ def _object(value: Any) -> bool:
     return type(value) is dict
 
 
+def _enum(value: Any, name: str) -> bool:
+    """A str in the enum. Never `x in set` on a raw value: a list or dict is unhashable and would raise."""
+    return type(value) is str and value in _ENUMS[name]
+
+
 def _check_string_fields(body: dict, keys: set[str]) -> tuple[int, str] | None:
     for key in keys:
         if type(body.get(key)) is not str:
@@ -79,7 +84,7 @@ def _check_customer(customer: Any) -> tuple[int, str] | None:
         return err
     if not _string(customer["id"], prefix="C-") or not _string(customer["home_geo"]):
         return 400, "INVALID_FIELD"
-    if customer["segment"] not in _ENUMS["segment"] or customer["age_band"] not in _ENUMS["age_band"]:
+    if not _enum(customer["segment"], "segment") or not _enum(customer["age_band"], "age_band"):
         return 400, "INVALID_FIELD"
     for key in ("account_age_days", "last_active_days", "avg_monthly_out"):
         if type(customer[key]) is not int or customer[key] < 0:
@@ -87,7 +92,7 @@ def _check_customer(customer: Any) -> tuple[int, str] | None:
     return None
 
 
-def _check_counterparty(value: Any) -> tuple[int, str] | None:
+def _check_counterparty(value: Any, internal: bool = False) -> tuple[int, str] | None:
     if not _object(value):
         return 400, "INVALID_FIELD"
     fields = {"account_id", "bank", "name", "first_seen"}
@@ -96,7 +101,10 @@ def _check_counterparty(value: Any) -> tuple[int, str] | None:
         return err
     if "first_seen" not in value:
         return 400, "MISSING_FIELD"
-    if not _string(value["account_id"]) or not (value["account_id"].startswith("A-") or value["account_id"].startswith("X-")):
+    if not _string(value["account_id"]):
+        return 400, "INVALID_FIELD"
+    # On INTERNAL, any string not in config.accounts is UNKNOWN_ACCOUNT (PS §8.4), checked in validate().
+    if not internal and not (value["account_id"].startswith("A-") or value["account_id"].startswith("X-")):
         return 400, "INVALID_FIELD"
     if not _string(value["bank"]) or not _string(value["name"]):
         return 400, "INVALID_FIELD"
@@ -167,24 +175,25 @@ def _check_type_fields(body: dict, event_type: str) -> tuple[int, str] | None:
     if event_type in {"RULES_UPDATE"}:
         return None if _object(body["rules"]) else (400, "INVALID_FIELD")
     if event_type == "ANALYST_VERDICT":
-        return None if type(body["ref_seq"]) is int and body["ref_seq"] > 0 and body["verdict"] in _ENUMS["verdict"] else (400, "INVALID_FIELD")
+        return None if type(body["ref_seq"]) is int and body["ref_seq"] > 0 and _enum(body["verdict"], "verdict") else (400, "INVALID_FIELD")
     if event_type == "SESSION_END":
         return None
     if event_type in _CUSTOMER_EVENTS:
         err = _check_customer(body["customer"])
         if err:
             return err
-    if event_type in _MONEY_EVENTS and (not _string(body["account_id"], prefix="A-") or type(body["amount"]) is not int or body["amount"] <= 0):
+    # account_id: only a non-string is INVALID_FIELD; any string not in config.accounts is UNKNOWN_ACCOUNT (PS §8.4).
+    if event_type in _MONEY_EVENTS and (not _string(body["account_id"]) or type(body["amount"]) is not int or body["amount"] <= 0):
         return 400, "INVALID_FIELD"
     if event_type in _MONEY_EVENTS and event_type != "ANALYST_VERDICT":
         if event_type == "TRANSFER":
-            if body["rail"] not in _ENUMS["rail"] or not _string(body["device_id"]) or not _string(body["geo"]):
+            if not _enum(body["rail"], "rail") or not _string(body["device_id"]) or not _string(body["geo"]):
                 return 400, "INVALID_FIELD"
-            err = _check_counterparty(body["counterparty"])
+            err = _check_counterparty(body["counterparty"], internal=body["rail"] == "INTERNAL")
             if err:
                 return err
         elif event_type == "CARD_TXN":
-            if not _string(body["card_id"]) or body["entry_mode"] not in _ENUMS["entry_mode"]:
+            if not _string(body["card_id"]) or not _enum(body["entry_mode"], "entry_mode"):
                 return 400, "INVALID_FIELD"
             err = _check_merchant(body["merchant"])
             if err:
@@ -207,7 +216,8 @@ def _check_type_fields(body: dict, event_type: str) -> tuple[int, str] | None:
         err = _check_beneficiary(body["beneficiary"])
         if err:
             return err
-    if "memo" in body and body["memo"] is not None and not _string(body["memo"]):
+    # memo is listed only on TRANSFER and MFS_CASHOUT; elsewhere it is an unlisted field and ignored (PS §7.2, §7.3).
+    if event_type in {"TRANSFER", "MFS_CASHOUT"} and body.get("memo") is not None and not _string(body["memo"]):
         return 400, "INVALID_FIELD"
     return None
 

@@ -339,6 +339,7 @@ No commits or redeploys after 10:00 PM. Don't share the solution with other team
 2. Order of 400 checks when an event could fail two ways. The spec says each invalid test event has exactly one problem, so we use:
    envelope → UNKNOWN_TYPE → type fields → UNKNOWN_SESSION → UNKNOWN_ACCOUNT → (sequencer) PAYLOAD_MISMATCH / STALE_SEQ.
 3. Duplicate of a seq whose first copy got 400: it isn't stored, so it's processed as a new event (follows from PS §8.4).
-4. Gap timer start: when an event with seq > next_seq is waiting and next_seq hasn't arrived. It restarts for each new missing seq.
+4. Gap timer start: when an event with seq > next_seq is waiting and next_seq hasn't arrived. When it fires, every missing seq
+   below the lowest buffered seq is given up at once (consecutive drops cost one timeout, keeping waits under the 8 s limit).
 5. Negative `account_age_days` / `last_active_days` / `avg_monthly_out`, and `seq` ≤ 0: we treat them as INVALID_FIELD (an "impossible value").
 6. Is `default.reason` NONE reported as `["NONE"]` when the default is used? Yes, it is the reason of the default.

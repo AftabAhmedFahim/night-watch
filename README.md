@@ -17,7 +17,7 @@ keep-alive pinger calls `/health` every 5 minutes so the instance never sleeps; 
 | Module | Role |
 |---|---|
 | `app/main.py` | FastAPI app: `GET /health`, `POST /decide`, JSON parsing, session lookup/creation |
-| `app/validation.py` | Every PS §8.4 400 error (schema, types, strict timestamps, unknown session) |
+| `app/validation.py` | Every PS §8.4 400 error (schema, types, strict timestamps, unknown session, unknown account) |
 | `app/sequencer.py` | Per-session ordering, duplicate replay, gap timer, 409s, compile prewarm, session cleanup |
 | `app/pipeline.py` | PS §10.2 steps 1–7, analyst verdicts, ruleset updates, response bodies and explanations |
 | `app/ledger.py` | Available balances, open holds, HOLDs per Dhaka-clock hour, frozen accounts, confirmed-fraud payees |
@@ -39,12 +39,13 @@ POST /decide ─► validation ─► sequencer ─► pipeline (PS §10.2 steps
 
 - **Validation** rejects bad events with 400. A rejected event changes nothing and does not take its seq's turn.
 - **Sequencer** processes each `session_id` strictly in seq order. It buffers early events, replays the stored response to a
-  duplicate (409 `PAYLOAD_MISMATCH` if the payload differs), gives up a missing seq after `gap_timeout_ms` (1500 ms) and
-  answers a late copy of it with 409 `STALE_SEQ`. When a `SESSION_START` or `RULES_UPDATE` arrives, its ruleset compile starts
+  duplicate (409 `PAYLOAD_MISMATCH` if the payload differs), gives up every missing seq below the lowest buffered one
+  after one `gap_timeout_ms` (1500 ms), and answers a late copy with 409 `STALE_SEQ`. When a `SESSION_START` or `RULES_UPDATE` arrives, its ruleset compile starts
   right away (prewarm), even if the event has to wait in the buffer.
 - **Pipeline** runs PS §10.2: money in, frozen check, funds check, rules, hold capacity, freeze, apply.
 
-All state is in memory per `session_id`. A session is freed 30 minutes after its `SESSION_END`.
+All state is in memory per `session_id`. A session is freed 30 minutes after its `SESSION_END`, or after 2 hours with no
+request at all (never while an event is pending or a gap timer runs).
 
 ## How the rules are compiled (the AI part)
 
@@ -128,7 +129,9 @@ python harness/replay.py <base_url> <night.json> [--stagger-ms 0]   # one night,
   rules' reasons in evaluation order, deduplicated, with `NONE` removed (`["NONE"]` if nothing is left). The ruleset
   default applies only when no rule matched.
 - Duplicate payloads are compared without `received_at`.
-- Sessions are freed 30 minutes after `SESSION_END`.
+- Sessions are freed 30 minutes after `SESSION_END`, or after 2 hours idle.
+- When the gap timer fires, every missing seq below the lowest buffered seq is given up at once, so consecutive
+  drops cost one gap timeout, not one each.
 - Any internal evaluator error falls back to the ruleset default and is logged, instead of returning a 500.
 
 ## AI tools used

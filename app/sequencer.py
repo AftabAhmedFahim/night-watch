@@ -18,8 +18,10 @@ _drainers: dict[int, asyncio.Task] = {}
 _gap_tasks: dict[int, asyncio.Task] = {}
 _prewarm_tasks: set[asyncio.Task] = set()
 _ended_at: dict[int, float] = {}
+_last_seen: dict[int, float] = {}   # last request time per session (idle cleanup)
 _clock = time.monotonic
-SESSION_TTL_S = 30 * 60
+SESSION_TTL_S = 30 * 60             # after SESSION_END
+IDLE_TTL_S = 2 * 60 * 60            # no request at all, SESSION_END or not (e.g. SESSION_END lost)
 
 
 def _canonical(event: Event) -> str:
@@ -73,19 +75,24 @@ def _prewarm(event: Event) -> None:
 
 
 def cleanup_sessions(store=session_store, now: float | None = None) -> None:
-    """Lazily drop completed sessions that have been idle for 30 minutes."""
+    """Lazily drop sessions 30 minutes after SESSION_END, or after 2 hours with no request at all.
+    Never one with a pending future (buffered or in-process event) or a running gap timer."""
     current = _clock() if now is None else now
     for session_id, session in list(store._sessions.items()):
-        ended = _ended_at.get(id(session))
-        if ended is None or current - ended < SESSION_TTL_S:
+        key = id(session)
+        ended, seen = _ended_at.get(key), _last_seen.get(key)
+        ended_expired = ended is not None and current - ended >= SESSION_TTL_S
+        idle_expired = seen is not None and current - seen >= IDLE_TTL_S
+        if not (ended_expired or idle_expired):
             continue
-        gap = _gap_tasks.get(id(session))
+        gap = _gap_tasks.get(key)
         if session.buffer or (gap is not None and not gap.done()):
             continue
         store._sessions.pop(session_id, None)
-        _ended_at.pop(id(session), None)
-        _drainers.pop(id(session), None)
-        _gap_tasks.pop(id(session), None)
+        _ended_at.pop(key, None)
+        _last_seen.pop(key, None)
+        _drainers.pop(key, None)
+        _gap_tasks.pop(key, None)
 
 
 async def _gap_timeout(session: Session, delay: float) -> None:
@@ -93,8 +100,11 @@ async def _gap_timeout(session: Session, delay: float) -> None:
         await asyncio.sleep(delay)
         async with session.lock:
             if session.next_seq not in session.buffer and session.buffer:
-                session.given_up.add(session.next_seq)
-                session.next_seq += 1
+                # Give up EVERY missing seq below the lowest buffered one at once: k consecutive drops
+                # cost one gap timeout, not k of them (PS §6.2, 8 s limit of §12).
+                lowest = min(session.buffer)
+                session.given_up.update(range(session.next_seq, lowest))
+                session.next_seq = lowest
                 _ensure_drain(session)
     finally:
         _gap_tasks.pop(id(session), None)
@@ -142,13 +152,15 @@ async def submit(session: Session, event: Event) -> tuple[int, dict]:
     - Duplicate of a stored seq (payload equal excluding received_at): replay the stored response,
       also for a seq that is still pending. Different payload: 409 PAYLOAD_MISMATCH.
     - seq already given up (night moved past it without it): 409 STALE_SEQ.
-    - seq > next_seq: buffer; after config.gap_timeout_ms with next_seq still missing, give it up
-      and continue. The timer must not run while next_seq is being processed.
+    - seq > next_seq: buffer; after config.gap_timeout_ms with next_seq still missing, give up every
+      missing seq below the lowest buffered one and continue. The timer must not run while next_seq is
+      being processed.
     - seq == next_seq: process via pipeline.process, store (status, body) incl. 422, advance,
       then drain the buffer.
     Every call must answer within 8 s (PS §12).
     """
     canonical = _canonical(event)
+    _last_seen[id(session)] = _clock()
     if event.type == "SESSION_START":
         cleanup_sessions()
     async with session.lock:
