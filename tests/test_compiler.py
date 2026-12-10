@@ -633,3 +633,52 @@ def test_live_night_zero_r2():
                 "don't check any further rules.")
     compiled = asyncio.run(compiler.compile_ruleset(ruleset(r2_ato02, R2, version="R-2")))
     assert [r.when for r in compiled.rules] == [W1, W2]
+
+
+# --- final pass over models skipped for local headroom -------------------------------------------
+
+GEMINI_A, GEMINI_B = ("gemini", "gemini-a"), ("gemini", "gemini-b")
+
+
+def _groq_over_local_estimate():
+    llm._state(GROQ).start(time.monotonic(), 8_000)      # local tracker: Groq's 8000 tokens/min already used
+
+
+def test_gemini_429s_then_groq_skipped_locally_is_still_tried(providers, monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-a,gemini-b")
+    calls, behaviour, _ = providers
+    behaviour["gemini"] = "429"
+    _groq_over_local_estimate()
+    compiled = asyncio.run(compiler.compile_ruleset(ruleset(R2)))
+    assert compiled.rules[0].when == W2
+    assert names(calls) == ["gemini", "gemini", "groq"]
+    assert llm.last_provider == "groq:openai/gpt-oss-120b"
+
+
+def test_every_provider_rate_limited_is_compile_error_within_budget(providers, monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-a,gemini-b")
+    calls, behaviour, _ = providers
+    behaviour["gemini"] = behaviour["groq"] = "429"
+    _groq_over_local_estimate()
+    started = time.monotonic()
+    with pytest.raises(CompileError):
+        asyncio.run(compiler.compile_ruleset(ruleset(R2)))
+    assert time.monotonic() - started < compiler.COMPILE_BUDGET_S
+    assert sorted(names(calls)) == ["gemini", "gemini", "groq"]        # each model at most once
+
+
+def test_first_model_succeeding_skips_final_pass(providers):
+    calls, _, _ = providers
+    llm._state(GEMINI).start(time.monotonic(), 250_000)  # Gemini over its local estimate; never needed
+    compiled = asyncio.run(compiler.compile_ruleset(ruleset(R2)))
+    assert compiled.rules[0].when == W2
+    assert names(calls) == ["groq"]
+
+
+def test_non_transient_failure_does_not_force_skipped_model(providers):
+    calls, behaviour, _ = providers
+    behaviour["gemini"] = "http 401"
+    _groq_over_local_estimate()
+    with pytest.raises(llm.LLMError):
+        asyncio.run(llm.complete("p", 6))
+    assert "groq" not in names(calls)
