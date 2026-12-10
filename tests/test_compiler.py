@@ -185,6 +185,19 @@ def test_canonical_fact_names(raw_fact, text, fact):
     assert compiler._normalize({"fact": raw_fact, "op": "gte", "value": 1}, text)["fact"] == fact
 
 
+@pytest.mark.parametrize("path", sorted(compiler.VALID_EVENT_PATHS))
+def test_every_bare_event_path_gets_the_prefix(path):
+    assert path not in compiler.VALID_KEYWORDS
+    assert compiler._canonical_fact(path) == f"event.{path}"
+
+
+def test_prefix_fix_leaves_keywords_and_undefined_alone():
+    for fact in ("account.balance", "counterparty.is_new", "f.out_cnt_60m", "event.memo", "undefined:customer.segment",
+                 "merchant.foo"):
+        assert compiler._canonical_fact(fact) == fact
+    assert validate_condition({"fact": "undefined:customer.segment", "op": "eq", "value": "ELDERLY"})
+
+
 @pytest.mark.parametrize("cue", ["including this one", "this transfer also counts", "counting this one",
                                  "the current one counts too", "this one included"])
 def test_current_counts_cues(cue):
