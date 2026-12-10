@@ -6,6 +6,7 @@ import pytest
 
 from app import sequencer
 from app.rules import compiler
+from app.session import SessionStore
 from app.types import Event, Session
 
 
@@ -125,3 +126,35 @@ def test_rules_update_prewarm_survives_gap(monkeypatch):
     assert elapsed < 8
     assert results == [(200, {"seq": 3}), (200, {"seq": 4})]
     assert len(calls) == 1
+
+
+def test_session_cleanup_uses_injected_clock_and_keeps_pending(monkeypatch):
+    store = SessionStore()
+    session = store.create("old")
+    clock = [100.0]
+    monkeypatch.setattr(sequencer, "_clock", lambda: clock[0])
+
+    async def process(session, current):
+        return 200, {"seq": current.seq}
+
+    monkeypatch.setattr(sequencer, "process", process)
+
+    async def finish():
+        return await sequencer.submit(session, Event.from_body({
+            "session_id": "old", "seq": 1, "type": "SESSION_END", "ts": TS, "received_at": TS,
+        }))
+
+    assert run(finish()) == (200, {"seq": 1})
+    clock[0] = 100 + sequencer.SESSION_TTL_S - 1
+    sequencer.cleanup_sessions(store)
+    assert store.get("old") is session
+
+    session.buffer[2] = ("pending", Event.from_body({
+        "session_id": "old", "seq": 2, "type": "SESSION_END", "ts": TS, "received_at": TS,
+    }), None)
+    clock[0] += 1
+    sequencer.cleanup_sessions(store)
+    assert store.get("old") is session
+    session.buffer.clear()
+    sequencer.cleanup_sessions(store)
+    assert store.get("old") is None

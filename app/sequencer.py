@@ -6,15 +6,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
 from app.pipeline import process
 from app.rules import compiler
+from app.session import store as session_store
 from app.types import Event, Session, StoredResponse, error_body
 
 
 _drainers: dict[int, asyncio.Task] = {}
 _gap_tasks: dict[int, asyncio.Task] = {}
 _prewarm_tasks: set[asyncio.Task] = set()
+_ended_at: dict[int, float] = {}
+_clock = time.monotonic
+SESSION_TTL_S = 30 * 60
 
 
 def _canonical(event: Event) -> str:
@@ -67,6 +72,22 @@ def _prewarm(event: Event) -> None:
     task.add_done_callback(finish)
 
 
+def cleanup_sessions(store=session_store, now: float | None = None) -> None:
+    """Lazily drop completed sessions that have been idle for 30 minutes."""
+    current = _clock() if now is None else now
+    for session_id, session in list(store._sessions.items()):
+        ended = _ended_at.get(id(session))
+        if ended is None or current - ended < SESSION_TTL_S:
+            continue
+        gap = _gap_tasks.get(id(session))
+        if session.buffer or (gap is not None and not gap.done()):
+            continue
+        store._sessions.pop(session_id, None)
+        _ended_at.pop(id(session), None)
+        _drainers.pop(id(session), None)
+        _gap_tasks.pop(id(session), None)
+
+
 async def _gap_timeout(session: Session, delay: float) -> None:
     try:
         await asyncio.sleep(delay)
@@ -105,6 +126,8 @@ async def _drain(session: Session) -> None:
                 session.stored[event.seq] = StoredResponse(
                     payload=json.loads(canonical), status=result[0], body=result[1]
                 )
+                if event.type == "SESSION_END":
+                    _ended_at[id(session)] = _clock()
                 session.next_seq += 1
                 if not future.done():
                     future.set_result(result)
@@ -126,6 +149,8 @@ async def submit(session: Session, event: Event) -> tuple[int, dict]:
     Every call must answer within 8 s (PS §12).
     """
     canonical = _canonical(event)
+    if event.type == "SESSION_START":
+        cleanup_sessions()
     async with session.lock:
         stored = session.stored.get(event.seq)
         if stored is not None:
