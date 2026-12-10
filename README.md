@@ -1,89 +1,153 @@
 # Night Watch
 
-A real-time fraud rule engine behind an HTTP API, built for the RUET CSE Fest 2K27 Byte City AI Hackathon (Mission 01).
-`POST /decide` takes one banking event and returns its decision. It puts each night's events back in order, keeps
-balances, holds and freezes, and applies the live fraud rules, which arrive in plain English and are compiled into
-exact conditions by an LLM.
+Night Watch is a real-time fraud rule engine built for Mission 01 of the Byte City AI Hackathon (RUET CSE Fest 2K27).
+It exposes `GET /health` and `POST /decide`. For each banking event it applies the live fraud rules, which arrive in
+plain English and are compiled into exact conditions. It keeps each night's bank state (balances, holds, freezes) and
+returns one decision per event, even when events arrive out of order, duplicated, late or not at all.
 
-## Setup and run
+## Live deployment
 
-```bash
-python -m venv .venv
-.venv/Scripts/pip install -r requirements-dev.txt     # Linux/mac: .venv/bin/pip
-cp .env.example .env                                   # fill in the variables below
-uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1
-```
+**Base URL: https://night-watch-iojw.onrender.com**
 
-Always run **exactly one worker**: all state lives in memory per `session_id`.
-
-| Env var | Meaning |
-|---|---|
-| `GEMINI_API_KEY`, `GEMINI_MODEL` | Primary rule compiler: Gemini Flash, free tier |
-| `GROQ_API_KEY`, `GROQ_MODEL` | Fallback on 429/timeout: Groq, free tier (OpenAI-compatible API) |
-| `PORT` | HTTP port (default 8000) |
-
-Docker: `docker build -t night-watch . && docker run -p 8000:8000 --env-file .env night-watch`
-
-## Test
-
-```bash
-pytest -q                                                                         # unit tests
-python harness/replay.py http://127.0.0.1:8000 docs/Night_Watch_Night_0.json      # practice night, field-by-field diff
-for f in harness/nights/*.json; do python harness/replay.py http://127.0.0.1:8000 "$f"; done   # our edge-case nights
-python harness/replay.py http://127.0.0.1:8000 harness/nights/E5-rush.json --stagger-ms 0       # 30 concurrent requests
-```
-
-`python harness/run_all.py <base_url> [--verbose]` replays Night 0 and every file in `harness/nights/` and prints one line per night.
-
-`harness/nights/` holds hand-worked nights in the Night 0 format: ledger and holds (E1), duplicates, 400 then resend,
-payload mismatch, a gap and a stale copy (E2), freeze (E3), a FRAUD verdict marking a payee (E4), and a 30-request rush on one
-account (E5).
-
-## Deploy
-
-- **Render** web service, Singapore region, built from the `Dockerfile`, free instance. Health check path: `/health`.
-- **Single worker** (`--workers 1` in the Dockerfile `CMD`). All state is in memory, so never scale above one instance or worker.
-- **Auto-deploy on every push to `main`** during the build window. Check the live URL with `python harness/run_all.py https://<service>.onrender.com`.
-- API keys (`GEMINI_*`, `GROQ_*`) are set in Render's environment, never in the repo.
-- **At submission: turn auto-deploy OFF** in Render, and record the deployed commit hash. The service must not change after 10:00 PM
-  and must stay up through the evaluation window.
-- The free instance sleeps when idle, and a restart wipes in-memory nights. Keep an external pinger on `/health` running during evaluation.
+The service runs on Render (Singapore region) from the `Dockerfile` as a single worker on a free instance. An external
+keep-alive pinger calls `/health` every 5 minutes so the instance never sleeps; a restart would wipe in-memory nights.
 
 ## Architecture
 
+| Module | Role |
+|---|---|
+| `app/main.py` | FastAPI app: `GET /health`, `POST /decide`, JSON parsing, session lookup/creation |
+| `app/validation.py` | Every PS §8.4 400 error (schema, types, strict timestamps, unknown session) |
+| `app/sequencer.py` | Per-session ordering, duplicate replay, gap timer, 409s, compile prewarm, session cleanup |
+| `app/pipeline.py` | PS §10.2 steps 1–7, analyst verdicts, ruleset updates, response bodies and explanations |
+| `app/ledger.py` | Available balances, open holds, HOLDs per Dhaka-clock hour, frozen accounts, confirmed-fraud payees |
+| `app/features.py` | The `f.*` window features of the RL §2 keyword table |
+| `app/facts.py` | Built-in facts (`account.*`, `txn.*`, `counterparty.*`) and `event.<path>` lookups |
+| `app/rules/compiler.py` | English ruleset → compiled conditions: outcome regex, validator, alias map, caches |
+| `app/rules/evaluator.py` | Strict-typed operators, missing-fact semantics, rule order, `stop`, facts collection |
+| `app/rules/llm.py` | The only LLM call site: provider chain, rate tracker, time budget |
+| `app/rules/prompt.py` | Compiler prompt: keyword table, RL §1.7 conventions, few-shot example |
+| `app/types.py`, `app/session.py` | Shared types and the in-memory session store |
+
+Request flow:
+
 ```
-POST /decide ─► main.py ─► validation.py ─► sequencer.py ─► pipeline.py ─┬─► rules/compiler.py ─► rules/llm.py (Gemini → Groq)
-  JSON parse     400s        per-session order,     steps 1–7 of     │      (SESSION_START / RULES_UPDATE)
-                             duplicates, 409s,      PS §10.2         └─► rules/evaluator.py ─► facts.py ─► features.py
-                             1500 ms gap timer      + ledger.py           (money-out events)
+POST /decide ─► validation ─► sequencer ─► pipeline (PS §10.2 steps 1–7) ─► response
+                  400s         order · duplicates ·    money in → frozen → funds → rules →
+                               gap timeout · 409s      hold capacity → freeze → apply
 ```
 
-- **Validation** returns the PS §8.4 400 errors. Invalid events change nothing and don't take their seq's turn.
-- **Sequencer** processes each night strictly in seq order. It buffers early events, gives up a missing seq after
-  `gap_timeout_ms`, replays stored answers to duplicates, and returns 409 for mismatches and stale copies.
-- **Pipeline** runs money in → frozen → funds → rules → hold capacity → freeze → apply. It also handles analyst verdicts and ruleset
-  updates (a 422 on compile failure).
-- **Ledger** tracks available balances, open holds (incl. INTERNAL receivers), HOLDs per Dhaka-clock hour, frozen accounts,
-  and confirmed-fraud payees.
-- **Compiler**: outcome words are parsed by regex. Conditions come from one LLM call per ruleset (Gemini, falling back to Groq),
-  are checked by a validator, and are cached by exact text. Explanations come from a template, never the LLM.
-- **Evaluator** applies strict-typed operators and missing-fact semantics, orders rules by (priority, id), honours stop, and collects facts.
+- **Validation** rejects bad events with 400. A rejected event changes nothing and does not take its seq's turn.
+- **Sequencer** processes each `session_id` strictly in seq order. It buffers early events, replays the stored response to a
+  duplicate (409 `PAYLOAD_MISMATCH` if the payload differs), gives up a missing seq after `gap_timeout_ms` (1500 ms) and
+  answers a late copy of it with 409 `STALE_SEQ`. When a `SESSION_START` or `RULES_UPDATE` arrives, its ruleset compile starts
+  right away (prewarm), even if the event has to wait in the buffer.
+- **Pipeline** runs PS §10.2: money in, frozen check, funds check, rules, hold capacity, freeze, apply.
 
-Team docs: `CLAUDE.md` (rules and traps), `PRD.md` (requirements), `plan.md` (work split), `review.md` (checklists).
+All state is in memory per `session_id`. A session is freed 30 minutes after its `SESSION_END`.
+
+## How the rules are compiled (the AI part)
+
+- **Outcome** (decision, reason, freeze, stop) is parsed by regex from the fixed wording. The LLM never decides it.
+- **Condition** comes from **one LLM call per ruleset** that covers every uncached rule text. The prompt holds the keyword
+  table, the RL §1.7 wording conventions and a few-shot example. The reply is JSON only, at temperature 0.
+- **Providers:** Groq `openai/gpt-oss-120b` and Gemini `gemini-3.5-flash` and `gemini-3-flash-preview`. A per-provider
+  rate tracker counts requests and tokens per minute; the fastest model with free-tier headroom goes first, and the chain
+  moves on after a 429, a timeout or an error. The whole compile has a **6 s budget**.
+- **Validator:** every fact must be a keyword-table name or a valid `event.<path>`; ops and value types must fit; nesting
+  depth is limited; every number and quoted string in the text must appear in the output (and no extra numbers). Rules
+  that fail are retried once, with the errors sent back to the model.
+- **Alias map:** irregular feature names (`f.out_cnt_60m`, `f.failed_25m`, `f.out_sum_30m_inc`, `f.payers_60m`, ...) are
+  mapped by meaning, and a window with no keyword becomes `undefined:` (always missing). A missing `event.` prefix is added
+  automatically.
+- **Caches** are keyed by exact text, per ruleset and per rule, and concurrent compiles share in-flight work. Failed compiles
+  are not cached. 422 `COMPILATION_FAILED` is returned only when everything fails.
+- Explanations come from a template, never from the LLM.
+
+## Setup and run
+
+Python 3.12. Windows PowerShell:
+
+```powershell
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt          # add -r requirements-dev.txt for tests
+Copy-Item .env.example .env                              # then fill in the values
+.venv\Scripts\uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+```
+
+bash (Linux/macOS):
+
+```bash
+python -m venv .venv
+.venv/bin/pip install -r requirements.txt               # add -r requirements-dev.txt for tests
+cp .env.example .env                                     # then fill in the values
+.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
+```
+
+Variables in `.env` (names only; never commit `.env`):
+
+- `GEMINI_API_KEY`, `GEMINI_MODEL` (may be a comma-separated list)
+- `GROQ_API_KEY`, `GROQ_MODEL`
+- `MISTRAL_API_KEY`, `MISTRAL_MODEL`: optional, currently disabled in `app/rules/llm.py`
+
+**Always run a single worker.** Each night's ledger, holds, sequencer buffer and stored responses live in process
+memory, so a second worker would see a different, empty state for the same `session_id`.
+
+Docker: `docker build -t night-watch . && docker run -p 8000:8000 --env-file .env night-watch`
+
+## Testing
+
+```bash
+pytest -q
+```
+
+The LLM is mocked in unit tests; real calls are blocked under pytest. Live compiler tests run only with
+`NIGHTWATCH_LIVE_LLM=1`.
+
+Harness (against a running server, local or live):
+
+```bash
+python harness/run_all.py <base_url> [--verbose]                    # Night 0 + harness/nights/E1–E5, one line per night
+python harness/replay.py <base_url> <night.json> [--stagger-ms 0]   # one night, field-by-field diff
+```
+
+`replay.py` gives each run a fresh `session_id` and compares status, decision, reason codes, matched rules, actions,
+`balance_after` and every fact with strict JSON types. The hand-worked nights in `harness/nights/`:
+
+| Night | Covers |
+|---|---|
+| E1-ledger-holds | Balances, HOLDs, hourly hold capacity, analyst verdicts (LEGIT, FRAUD, repeated, on a non-HOLD), insufficient funds, money in |
+| E2-delivery | Duplicates, 409 `PAYLOAD_MISMATCH`, a 400 then a valid resend, a gap given up, 409 `STALE_SEQ`, unknown session |
+| E3-freeze | A freezing DECLINE, later debits declined as frozen, money in still credited, a `RULES_UPDATE` |
+| E4-confirmed-fraud | A FRAUD verdict on an approved transfer marks its payee, so a later transfer to it sees `counterparty.confirmed_fraud` |
+| E5-rush | 30 transfers on one account sent concurrently (`--stagger-ms 0`), still processed in seq order |
+
+## Assumptions (where the spec is silent)
+
+- When several rules match, the most severe decision wins (DECLINE > HOLD > APPROVE). `reason_codes` are the matched
+  rules' reasons in evaluation order, deduplicated, with `NONE` removed (`["NONE"]` if nothing is left). The ruleset
+  default applies only when no rule matched.
+- Duplicate payloads are compared without `received_at`.
+- Sessions are freed 30 minutes after `SESSION_END`.
+- Any internal evaluator error falls back to the ruleset default and is logged, instead of returning a 500.
 
 ## AI tools used
 
-- **Claude Code** (Anthropic, Claude Opus) with the `karpathy-guidelines` and `ponytail` plugins: scaffolding, docs,
-  pipeline/ledger code and tests. _(Person D)_
-- _Person A: TBD_
-- _Person B: TBD_
-- _Person C: TBD_
-- **Runtime LLMs:** Google Gemini Flash (free tier) and Groq (free tier) compile rule text into conditions.
+- **Claude Code** (Anthropic), with the Karpathy guidelines, Ponytail and taste skills, used by Aftab.
+- **OpenAI Codex**, used by the other teammates for code generation and review.
+- **Runtime LLMs** that compile the English rules: Gemini (`gemini-3.5-flash`, `gemini-3-flash-preview`) and Groq
+  (`openai/gpt-oss-120b`), free tiers only.
 
-## Open-source libraries and credits
+All code was written during the contest window, and every member reviewed it and can explain it.
+
+## Open-source credits
 
 - [FastAPI](https://fastapi.tiangolo.com/) (MIT), with [Starlette](https://www.starlette.io/) (BSD-3) and [Pydantic](https://docs.pydantic.dev/) (MIT)
 - [Uvicorn](https://www.uvicorn.org/) (BSD-3)
 - [HTTPX](https://www.python-httpx.org/) (BSD-3)
 - [python-dotenv](https://github.com/theskumar/python-dotenv) (BSD-3)
 - [pytest](https://pytest.org/) (MIT)
+
+## Team
+
+Team: [names]
