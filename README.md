@@ -150,4 +150,4 @@ All code was written during the contest window, and every member reviewed it and
 
 ## Team
 
-Team: [names]
+Team: Touch_Grass
