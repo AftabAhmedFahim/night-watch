@@ -5,6 +5,7 @@ import asyncio
 import pytest
 
 from app import sequencer
+from app.rules import compiler
 from app.types import Event, Session
 
 
@@ -88,3 +89,39 @@ def test_sessions_are_isolated(fake_process):
         return await asyncio.gather(sequencer.submit(first, event(1, "one")), sequencer.submit(second, event(1, "two")))
     assert run(scenario()) == [(200, {"seq": 1}), (200, {"seq": 1})]
     assert {name for name, _ in fake_process} == {"one", "two"}
+
+
+def test_rules_update_prewarm_survives_gap(monkeypatch):
+    calls = []
+    rules = {"version": "R-2", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": []}
+
+    async def slow_compile(ruleset):
+        calls.append(ruleset)
+        await asyncio.sleep(5)
+        return object()
+
+    async def process(session, current):
+        if current.type == "RULES_UPDATE":
+            await compiler.compile_ruleset(current.payload["rules"])
+        return 200, {"seq": current.seq}
+
+    compiler._reset_state()
+    monkeypatch.setattr(compiler, "_compile_uncached", slow_compile)
+    monkeypatch.setattr(sequencer, "process", process)
+    session = Session("S-1")
+    session.config = {"gap_timeout_ms": 1500}
+
+    async def scenario():
+        started = asyncio.get_running_loop().time()
+        update = asyncio.create_task(sequencer.submit(session, Event.from_body({
+            "session_id": "S-1", "seq": 3, "type": "RULES_UPDATE", "ts": TS,
+            "received_at": TS, "rules": rules,
+        })))
+        next_event = asyncio.create_task(sequencer.submit(session, event(4)))
+        results = await asyncio.wait_for(asyncio.gather(update, next_event), 8)
+        return asyncio.get_running_loop().time() - started, results
+
+    elapsed, results = run(scenario())
+    assert elapsed < 8
+    assert results == [(200, {"seq": 3}), (200, {"seq": 4})]
+    assert len(calls) == 1

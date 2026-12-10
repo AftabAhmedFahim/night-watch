@@ -8,11 +8,13 @@ import asyncio
 import json
 
 from app.pipeline import process
+from app.rules import compiler
 from app.types import Event, Session, StoredResponse, error_body
 
 
 _drainers: dict[int, asyncio.Task] = {}
 _gap_tasks: dict[int, asyncio.Task] = {}
+_prewarm_tasks: set[asyncio.Task] = set()
 
 
 def _canonical(event: Event) -> str:
@@ -44,6 +46,25 @@ def _cancel_gap_timer(session: Session) -> None:
     task = _gap_tasks.pop(id(session), None)
     if task is not None and task is not asyncio.current_task():
         task.cancel()
+
+
+def _prewarm(event: Event) -> None:
+    ruleset = None
+    if event.type == "SESSION_START":
+        ruleset = event.payload["config"]["rules"]
+    elif event.type == "RULES_UPDATE":
+        ruleset = event.payload["rules"]
+    if ruleset is None:
+        return
+    task = asyncio.create_task(compiler.compile_ruleset(ruleset))
+    _prewarm_tasks.add(task)
+
+    def finish(completed: asyncio.Task) -> None:
+        _prewarm_tasks.discard(completed)
+        if not completed.cancelled():
+            completed.exception()  # consume CompileError; pipeline reports it at its seq
+
+    task.add_done_callback(finish)
 
 
 async def _gap_timeout(session: Session, delay: float) -> None:
@@ -122,6 +143,7 @@ async def submit(session: Session, event: Event) -> tuple[int, dict]:
             return 409, error_body("STALE_SEQ")
         else:
             future = asyncio.get_running_loop().create_future()
+            _prewarm(event)
             session.buffer[event.seq] = (canonical, event, future)
             _ensure_drain(session)
     return await future
